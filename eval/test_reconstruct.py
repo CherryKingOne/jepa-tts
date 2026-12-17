@@ -45,29 +45,47 @@ def decode_mel_to_wav(
     return np.clip(arr, -1.0, 1.0).astype(np.float32)
 
 
+def spectral_sharpness(mel_norm: torch.Tensor) -> float:
+    """Measure average adjacent frequency-bin contrast to detect over-smoothing."""
+    return float((mel_norm[:, :, 1:] - mel_norm[:, :, :-1]).abs().mean().item())
+
+
+def compute_raw_wav_mel_l1(wav_ref: torch.Tensor, wav_hat: np.ndarray, frontend: AudioFrontend) -> float:
+    """Measure true waveform roundtrip raw Log-Mel L1 against original audio on shared length."""
+    hat_t = torch.from_numpy(wav_hat).float()
+    n = min(wav_ref.numel(), hat_t.numel())
+    mel_ref = frontend.waveform_to_mel(wav_ref.view(-1)[:n], apply_norm=False)
+    mel_hat = frontend.waveform_to_mel(hat_t[:n], apply_norm=False)
+    mt = min(mel_ref.size(0), mel_hat.size(0))
+    return float(F.l1_loss(mel_hat[:mt], mel_ref[:mt]).item())
+
+
 def save_mel_comparison_plot(
     mel_gt: torch.Tensor,
+    mel_prior: torch.Tensor,
     mel_pure: torch.Tensor,
     mel_prompt: torch.Tensor,
     sample_id: str,
     out_path: Path,
 ) -> None:
-    """Save side-by-side Mel spectrogram comparison image."""
+    """Save 4-panel side-by-side Mel spectrogram comparison image."""
     plt.rcParams["font.sans-serif"] = ["PingFang SC", "Hiragino Sans GB", "STHeiti", "Arial Unicode MS", "DejaVu Sans"]
     plt.rcParams["axes.unicode_minus"] = False
 
     gt = mel_gt.squeeze(0).cpu().numpy().T
+    prior = mel_prior.squeeze(0).cpu().numpy().T
     pure = mel_pure.squeeze(0).cpu().numpy().T
     prm = mel_prompt.squeeze(0).cpu().numpy().T
     vmin, vmax = float(gt.min()), float(gt.max())
 
-    fig, axes = plt.subplots(3, 1, figsize=(12, 8), dpi=150)
+    fig, axes = plt.subplots(4, 1, figsize=(12, 10), dpi=150)
     titles = [
         f"1. 真实原声 Log-Mel ({sample_id})",
-        "2. 纯 Z_jepa (无声学 Prompt) -> Flow Matching 重建 Mel",
-        "3. Z_jepa + 1.5s 声学参考 Prompt -> Flow Matching 重建 Mel",
+        "2a. MelPriorNet 粗轮廓预测 (无 Flow 精修)",
+        "2. 纯 Z_jepa (无声学 Prompt) -> x1-Residual Flow 重建 Mel",
+        "3. Z_jepa + 1.5s 声学参考 Prompt -> x1-Residual Flow 重建 Mel",
     ]
-    for ax, mat, title in zip(axes, [gt, pure, prm], titles):
+    for ax, mat, title in zip(axes, [gt, prior, pure, prm], titles):
         ax.imshow(mat, aspect="auto", origin="lower", cmap="magma", vmin=vmin, vmax=vmax)
         ax.set_title(title, loc="left", fontsize=10.5, fontweight="bold")
         ax.set_ylabel("Mel")
@@ -100,7 +118,7 @@ def main() -> None:
     parser.add_argument("--vocoder-ckpt", type=str, default="checkpoints/vocoder/pretrained_24khz.safetensors")
     parser.add_argument("--langs", type=str, default="zh,en,ja,yue")
     parser.add_argument("--steps", type=int, default=16)
-    parser.add_argument("--cfg-scale", type=float, default=1.2)
+    parser.add_argument("--cfg-scale", type=float, default=1.0)
     parser.add_argument("--out-dir", type=str, default="outputs/reconstruct")
     args = parser.parse_args()
 
@@ -187,14 +205,27 @@ def main() -> None:
         l1_pure = float(F.l1_loss(mel_pure, mel_gt).item())
         l1_prm = float(F.l1_loss(mel_prompted[:, prompt_frames:], mel_gt[:, prompt_frames:]).item())
 
-        sf.write(str(out_dir / f"{sid}_0_orig.wav"), wav_gt.squeeze(0).numpy(), acfg.sample_rate)
-        sf.write(str(out_dir / f"{sid}_1_vocos_gt.wav"), decode_mel_to_wav(mel_gt, vocos, acfg, mel_mean, mel_std), acfg.sample_rate)
-        sf.write(str(out_dir / f"{sid}_2_z_jepa_only.wav"), decode_mel_to_wav(mel_pure, vocos, acfg, mel_mean, mel_std), acfg.sample_rate)
-        sf.write(str(out_dir / f"{sid}_3_z_jepa_prompted.wav"), decode_mel_to_wav(mel_prompted, vocos, acfg, mel_mean, mel_std), acfg.sample_rate)
-        save_mel_comparison_plot(mel_gt, mel_pure, mel_prompted, sid, out_dir / f"mel_compare_{sid}.png")
+        wav_gt_np = wav_gt.squeeze(0).numpy()
+        wav_voc_gt = decode_mel_to_wav(mel_gt, vocos, acfg, mel_mean, mel_std)
+        wav_prior = decode_mel_to_wav(mel_prior, vocos, acfg, mel_mean, mel_std)
+        wav_pure = decode_mel_to_wav(mel_pure, vocos, acfg, mel_mean, mel_std)
+        wav_prompt = decode_mel_to_wav(mel_prompted, vocos, acfg, mel_mean, mel_std)
 
+        sf.write(str(out_dir / f"{sid}_0_orig.wav"), wav_gt_np, acfg.sample_rate)
+        sf.write(str(out_dir / f"{sid}_1_vocos_gt.wav"), wav_voc_gt, acfg.sample_rate)
+        sf.write(str(out_dir / f"{sid}_2a_prior_only.wav"), wav_prior, acfg.sample_rate)
+        sf.write(str(out_dir / f"{sid}_2_z_jepa_only.wav"), wav_pure, acfg.sample_rate)
+        sf.write(str(out_dir / f"{sid}_3_z_jepa_prompted.wav"), wav_prompt, acfg.sample_rate)
+        save_mel_comparison_plot(mel_gt, mel_prior, mel_pure, mel_prompted, sid, out_dir / f"mel_compare_{sid}.png")
+
+        rt_gt = compute_raw_wav_mel_l1(wav_gt, wav_voc_gt, frontend)
+        rt_prior = compute_raw_wav_mel_l1(wav_gt, wav_prior, frontend)
+        rt_pure = compute_raw_wav_mel_l1(wav_gt, wav_pure, frontend)
+        rt_prm = compute_raw_wav_mel_l1(wav_gt, wav_prompt, frontend)
         print(
-            f"[{sid} | {rec['language']}] Mel L1 -> prior={l1_prior:.4f}, pure_flow={l1_pure:.4f}, prompted_tail={l1_prm:.4f}"
+            f"[{sid} | {rec['language']}] norm_L1(prior/flow/prm)=({l1_prior:.4f}/{l1_pure:.4f}/{l1_prm:.4f}) | "
+            f"freq_sharp(gt/prior/flow)=({spectral_sharpness(mel_gt):.3f}/{spectral_sharpness(mel_prior):.3f}/{spectral_sharpness(mel_pure):.3f}) | "
+            f"wav_raw_L1(vocGT/prior/flow/prm)=({rt_gt:.3f}/{rt_prior:.3f}/{rt_pure:.3f}/{rt_prm:.3f})"
         )
 
     print(f"All reconstructed audio & Mel comparison plots saved to: {out_dir}")

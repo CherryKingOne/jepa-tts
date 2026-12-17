@@ -48,10 +48,12 @@ def save_flow_curve(history: List[Dict[str, float]], out_path: Path) -> None:
     cfm_losses = [h["cfm_loss"] for h in history]
     prior_losses = [h["prior_loss"] for h in history]
     recon_losses = [h.get("recon_loss", 0.0) for h in history]
+    sharp_losses = [h.get("sharp_loss", 0.0) for h in history]
     fig, ax = plt.subplots(figsize=(7.5, 4.2), dpi=150)
-    ax.plot(steps, cfm_losses, color="#2563EB", linewidth=1.6, label="CFM Velocity MSE")
+    ax.plot(steps, cfm_losses, color="#2563EB", linewidth=1.6, label="CFM x1 MSE")
     ax.plot(steps, prior_losses, color="#10B981", linewidth=1.6, label="PriorNet Mel L1")
-    ax.plot(steps, recon_losses, color="#F59E0B", linewidth=1.5, label="Endpoint Recon L1")
+    ax.plot(steps, recon_losses, color="#F59E0B", linewidth=1.5, label="Flow x1 L1")
+    ax.plot(steps, sharp_losses, color="#EF4444", linewidth=1.3, label="Sharpness Diff L1")
     ax.set_title("Stage 3 Prior-Guided Flow Matching 损失曲线")
     ax.set_xlabel("Step")
     ax.set_ylabel("Loss")
@@ -177,6 +179,7 @@ def main() -> None:
         ep_loss = 0.0
         ep_cfm = 0.0
         ep_prior = 0.0
+        ep_sharp = 0.0
         ep_batches = 0
 
         for batch in loader:
@@ -209,6 +212,7 @@ def main() -> None:
             ep_loss += loss_val
             ep_cfm += metrics["cfm_loss"]
             ep_prior += metrics["prior_loss"]
+            ep_sharp += metrics.get("sharp_loss", 0.0)
             ep_batches += 1
 
             if global_step == 1 or global_step % int(fcfg["log_every"]) == 0 or global_step == total_steps:
@@ -220,18 +224,20 @@ def main() -> None:
                         "cfm_loss": metrics["cfm_loss"],
                         "prior_loss": metrics["prior_loss"],
                         "recon_loss": metrics["recon_loss"],
+                        "sharp_loss": metrics.get("sharp_loss", 0.0),
                     }
                 )
                 print(
                     f"ep {epoch:02d}/{epochs:02d} | step {global_step:04d}/{total_steps:04d} | "
-                    f"total={loss_val:.4f} (cfm={metrics['cfm_loss']:.4f}, prior={metrics['prior_loss']:.4f}, recon={metrics['recon_loss']:.4f}) | "
+                    f"total={loss_val:.4f} (mse={metrics['cfm_loss']:.4f}, prior={metrics['prior_loss']:.4f}, "
+                    f"l1={metrics['recon_loss']:.4f}, sharp={metrics.get('sharp_loss', 0.0):.4f}) | "
                     f"lr={lr:.2e} | {time.time() - t_start:.1f}s"
                 )
 
         if ep_batches > 0:
             print(
                 f"--- Epoch {epoch:02d} avg total={ep_loss / ep_batches:.4f} "
-                f"(cfm={ep_cfm / ep_batches:.4f}, prior={ep_prior / ep_batches:.4f}) ---"
+                f"(mse={ep_cfm / ep_batches:.4f}, prior={ep_prior / ep_batches:.4f}, sharp={ep_sharp / ep_batches:.4f}) ---"
             )
 
         meta = {
