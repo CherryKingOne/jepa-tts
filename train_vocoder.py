@@ -23,7 +23,13 @@ if str(ROOT) not in sys.path:
 
 from data.audio_frontend import AudioConfig, AudioFrontend
 from data.dataset import LanguageTemperatureSampler, load_manifest
-from data.paths import find_project_root, resolve_project_path
+from data.paths import (
+    apply_version_prefix,
+    find_project_root,
+    pick_next_version,
+    resolve_project_path,
+    resolve_versioned_dir,
+)
 from models.blocks import select_device
 from models.checkpoint import save_checkpoint
 from models.vocoder import MultiResSTFTLoss, Vocos, VocosConfig, VocosDiscriminator
@@ -96,6 +102,7 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--num-workers", type=int, default=None)
+    parser.add_argument("--version", type=str, default="auto", help="Version prefix tag (e.g. v1, v2, auto).")
     args = parser.parse_args()
 
     cfg = yaml.safe_load(resolve_project_path(args.config, project_root, prefer_existing_cwd=True).read_text(encoding="utf-8"))
@@ -149,10 +156,18 @@ def main() -> None:
     opt_g = torch.optim.AdamW(gen.parameters(), lr=float(vcfg["lr"]), betas=(0.8, 0.99))
     opt_d = torch.optim.AdamW(disc.parameters(), lr=float(vcfg["lr"]) * disc_lr_ratio, betas=(0.8, 0.99))
 
-    ckpt_dir = resolve_project_path(vcfg["checkpoint_dir"], project_root)
-    out_dir = resolve_project_path(vcfg["output_dir"], project_root)
+    ckpt_base = resolve_project_path(vcfg["checkpoint_dir"], project_root)
+    out_base = resolve_project_path(vcfg["output_dir"], project_root)
+    version_tag = pick_next_version(
+        args.version,
+        search_roots=[ckpt_base.parent, out_base.parent],
+        match_suffixes=[ckpt_base.name, out_base.name],
+    )
+    ckpt_dir = resolve_versioned_dir(ckpt_base, version_tag)
+    out_dir = resolve_versioned_dir(out_base, version_tag)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[Version] {version_tag or 'unversioned'} | ckpt_dir={ckpt_dir} | out_dir={out_dir}")
 
     print(f"[Project Root] {project_root} | device={device} | Vocos params={sum(p.numel() for p in gen.parameters()) / 1e6:.2f}M")
 
@@ -222,15 +237,24 @@ def main() -> None:
             )
 
         if step % int(vcfg["eval_every"]) == 0 or step == total_steps:
-            sf.write(str(out_dir / f"step_{step:04d}_real.wav"), wav_real[0].detach().cpu().numpy(), acfg.sample_rate)
-            sf.write(str(out_dir / f"step_{step:04d}_vocos.wav"), np.clip(wav_fake[0].detach().cpu().numpy(), -1.0, 1.0), acfg.sample_rate)
+            sf.write(
+                str(out_dir / apply_version_prefix(f"step_{step:04d}_real.wav", version_tag)),
+                wav_real[0].detach().cpu().numpy(),
+                acfg.sample_rate,
+            )
+            sf.write(
+                str(out_dir / apply_version_prefix(f"step_{step:04d}_vocos.wav", version_tag)),
+                np.clip(wav_fake[0].detach().cpu().numpy(), -1.0, 1.0),
+                acfg.sample_rate,
+            )
 
     meta = {
+        "version": version_tag,
         "step": total_steps,
         "config": cfg,
         "mel_stats": mel_stats,
     }
-    latest_path = save_checkpoint(ckpt_dir / "latest.safetensors", gen.state_dict(), meta)
+    latest_path = save_checkpoint(ckpt_dir / apply_version_prefix("latest.safetensors", version_tag), gen.state_dict(), meta)
     print(f"Saved Vocos checkpoint to {latest_path}")
 
 

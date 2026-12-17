@@ -24,7 +24,13 @@ if str(ROOT) not in sys.path:
 from data.audio_frontend import AudioConfig
 from data.dataset import LanguageTemperatureSampler, Stage1AudioDataset, collate_stage1
 from data.masking import MaskConfig
-from data.paths import find_project_root, resolve_project_path
+from data.paths import (
+    apply_version_prefix,
+    find_project_root,
+    pick_next_version,
+    resolve_project_path,
+    resolve_versioned_dir,
+)
 from models.blocks import select_device
 from models.checkpoint import save_checkpoint
 from models.losses import JEPALossConfig, compute_jepa_loss
@@ -114,6 +120,7 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=None)
     parser.add_argument("--amp", action="store_true", help="Enable CUDA bfloat16/float16 autocast.")
     parser.add_argument("--max-steps", type=int, default=None, help="Optional cap for quick smoke tests.")
+    parser.add_argument("--version", type=str, default="auto", help="Version prefix tag (e.g. v1, v2, auto).")
     args = parser.parse_args()
 
     config_path = resolve_project_path(args.config, project_root=project_root, prefer_existing_cwd=True)
@@ -183,10 +190,17 @@ def main() -> None:
     if args.max_steps is not None:
         total_steps = min(total_steps, args.max_steps)
 
-    ckpt_dir = resolve_project_path(tcfg["checkpoint_dir"], project_root=project_root)
+    ckpt_base = resolve_project_path(tcfg["checkpoint_dir"], project_root=project_root)
     out_dir = resolve_project_path(tcfg["output_dir"], project_root=project_root)
+    version_tag = pick_next_version(
+        args.version,
+        search_roots=[ckpt_base.parent, out_dir],
+        match_suffixes=[ckpt_base.name, "stage1_"],
+    )
+    ckpt_dir = resolve_versioned_dir(ckpt_base, version_tag)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[Version] {version_tag or 'unversioned'} | ckpt_dir={ckpt_dir}")
 
     history: List[Dict[str, float]] = []
     global_step = 0
@@ -247,21 +261,24 @@ def main() -> None:
             print(f"--- Epoch {epoch:02d} avg loss: {epoch_loss / epoch_batches:.4f} ---")
 
         meta = {
+            "version": version_tag,
             "epoch": epoch,
             "global_step": global_step,
             "config": cfg,
             "mel_stats": mel_stats,
         }
-        latest_path = save_checkpoint(ckpt_dir / "latest.safetensors", model.state_dict(), meta)
+        latest_path = save_checkpoint(ckpt_dir / apply_version_prefix("latest.safetensors", version_tag), model.state_dict(), meta)
         if epoch % int(tcfg["save_every_epochs"]) == 0 or epoch == epochs:
-            save_checkpoint(ckpt_dir / f"epoch_{epoch:02d}.safetensors", model.state_dict(), meta)
+            save_checkpoint(ckpt_dir / apply_version_prefix(f"epoch_{epoch:02d}.safetensors", version_tag), model.state_dict(), meta)
 
         if args.max_steps is not None and global_step >= args.max_steps:
             break
 
-    save_training_curves(history, out_dir / "stage1_training_curve.png")
-    (out_dir / "stage1_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
-    print(f"Saved checkpoint to {latest_path} and curve to {out_dir / 'stage1_training_curve.png'}")
+    curve_path = out_dir / apply_version_prefix("stage1_training_curve.png", version_tag)
+    hist_path = out_dir / apply_version_prefix("stage1_history.json", version_tag)
+    save_training_curves(history, curve_path)
+    hist_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
+    print(f"Saved checkpoint to {latest_path} and curve to {curve_path}")
 
 
 if __name__ == "__main__":

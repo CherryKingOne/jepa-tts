@@ -78,8 +78,8 @@ jepa-tts/
 │   ├── manifest.jsonl               # 标准清单（id, audio, text, speaker, language, duration）
 │   ├── mel_stats.json               # 全局 Log-Mel 均值与标准差
 │   └── stats.json                   # 各语种数量、时长、说话人数统计
-├── checkpoints/                     # 训练保存的模型权重（不入 Git）
-└── outputs/                         # 试听音频、频谱图与遮挡可视化结果（不入 Git）
+├── checkpoints/                     # 模型权重（按 v1_stage1/v2_stage1... 与 v1_latest.safetensors 自动带版本号前缀）
+└── outputs/                         # 试听与图表（按 v1_reconstruct/v2_reconstruct/... 与 v2_*.wav 自动带版本号前缀）
 ```
 
 ---
@@ -110,13 +110,13 @@ uv sync --python 3.12
 # 2. 在任意目录下运行数据拉取脚本，均会自动动态定位项目根目录并存入 jepa-tts/dataset/
 uv run python data/prepare_manifest.py --mode B --total 3000
 
-# 3. 运行 Stage 1 训练（NVIDIA 显卡推荐开启 --amp 和 --num-workers 4 并调大 batch-size）
+# 3. 运行 Stage 1 训练（默认 --version auto 自动递增 v1_/v2_/v3_ 前缀防覆盖；也可手动传 --version v3）
 uv run python train_stage1_jepa.py --config configs/stage1_jepa.yaml --batch-size 64 --num-workers 4 --amp
 
-# 4. 验收 Stage 1 特征（检查是否塌缩 + 语言/说话人线性探针 + PCA 可视化）
+# 4. 验收 Stage 1 特征（自动读取最新 vN 权重并生成 outputs/vN_stage1_probe_report.png）
 uv run python eval/probe_jepa.py
 
-# 5. Stage 3 Prior-Guided Flow Matching 解码器训练 & 里程碑 2 重建验收（自动拉取 24kHz 预训练 Vocos；如需从 0 训练声码器可另跑 train_vocoder.py）
+# 5. Stage 3 Prior-Guided Flow 解码器训练 & 里程碑 2 重建验收（自动写到 outputs/vN_reconstruct/vN_*.wav）
 uv run python train_stage3_flow.py --config configs/stage3_flow.yaml --batch-size 32 --num-workers 4 --amp
 uv run python eval/test_reconstruct.py
 # 可选：若想从 0 训练 Vocos（含 Multi-Period + Multi-Res STFT 判别器）：

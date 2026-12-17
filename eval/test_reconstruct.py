@@ -20,7 +20,14 @@ if str(ROOT) not in sys.path:
 
 from data.audio_frontend import AudioConfig, AudioFrontend
 from data.dataset import load_manifest
-from data.paths import find_project_root, resolve_project_path
+from data.paths import (
+    apply_version_prefix,
+    find_latest_version_ckpt,
+    find_project_root,
+    normalize_version_tag,
+    resolve_project_path,
+    resolve_versioned_dir,
+)
 from models.blocks import select_device
 from models.checkpoint import load_checkpoint
 from models.flow_decoder import FlowDecoder, FlowDecoderConfig
@@ -113,9 +120,10 @@ def pick_test_records(records: List[dict], langs: List[str]) -> List[dict]:
 def main() -> None:
     project_root = find_project_root(Path(__file__))
     parser = argparse.ArgumentParser(description="Test Z_jepa -> Flow -> Vocos audio reconstruction.")
-    parser.add_argument("--stage1-ckpt", type=str, default="checkpoints/stage1/latest.safetensors")
-    parser.add_argument("--flow-ckpt", type=str, default="checkpoints/stage3_flow/latest.safetensors")
+    parser.add_argument("--stage1-ckpt", type=str, default=None, help="Optional Stage 1 ckpt override.")
+    parser.add_argument("--flow-ckpt", type=str, default=None, help="Optional Flow ckpt override.")
     parser.add_argument("--vocoder-ckpt", type=str, default="checkpoints/vocoder/pretrained_24khz.safetensors")
+    parser.add_argument("--version", type=str, default="auto", help="Version prefix tag (e.g. v2, v3, auto).")
     parser.add_argument("--langs", type=str, default="zh,en,ja,yue")
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--cfg-scale", type=float, default=1.0)
@@ -123,8 +131,34 @@ def main() -> None:
     args = parser.parse_args()
 
     device = select_device()
-    s1_state, s1_meta = load_checkpoint(resolve_project_path(args.stage1_ckpt, project_root, True), device="cpu")
-    fl_state, fl_meta = load_checkpoint(resolve_project_path(args.flow_ckpt, project_root, True), device="cpu")
+    if args.flow_ckpt is not None:
+        flow_ckpt_path = resolve_project_path(args.flow_ckpt, project_root, True)
+        flow_tag = ""
+    else:
+        flow_ckpt_path, flow_tag = find_latest_version_ckpt(
+            resolve_project_path("checkpoints/stage3_flow/latest.safetensors", project_root),
+            requested_version=args.version,
+        )
+    fl_state, fl_meta = load_checkpoint(flow_ckpt_path, device="cpu")
+    version_tag = (
+        normalize_version_tag(args.version)
+        if args.version.strip().lower() != "auto"
+        else str(fl_meta.get("version") or flow_tag or "v1")
+    )
+
+    if args.stage1_ckpt is not None:
+        stage1_ckpt_path = resolve_project_path(args.stage1_ckpt, project_root, True)
+    else:
+        recorded_s1 = Path(str(fl_meta.get("stage1_ckpt", ""))) if fl_meta.get("stage1_ckpt") else None
+        if recorded_s1 is not None and recorded_s1.is_file():
+            stage1_ckpt_path = recorded_s1
+        else:
+            stage1_ckpt_path, _ = find_latest_version_ckpt(
+                resolve_project_path("checkpoints/stage1/latest.safetensors", project_root),
+                requested_version=version_tag,
+            )
+    s1_state, s1_meta = load_checkpoint(stage1_ckpt_path, device="cpu")
+    print(f"[Eval Version] {version_tag} | stage1={stage1_ckpt_path.name} | flow={flow_ckpt_path.name}")
 
     cfg = fl_meta["config"]
     acfg = AudioConfig(**cfg["audio"])
@@ -162,10 +196,9 @@ def main() -> None:
 
     frontend = AudioFrontend(acfg, mel_mean=mel_mean, mel_std=mel_std)
     out_dir = resolve_project_path(args.out_dir, project_root)
+    if args.out_dir == "outputs/reconstruct" and version_tag:
+        out_dir = resolve_versioned_dir(out_dir, version_tag)
     out_dir.mkdir(parents=True, exist_ok=True)
-    stale_probe_wav = out_dir / "zh_00001_TEST_PRETRAINED_VOCOS.wav"
-    if stale_probe_wav.exists():
-        stale_probe_wav.unlink()
 
     for rec in selected:
         sid = rec["id"]
@@ -211,12 +244,19 @@ def main() -> None:
         wav_pure = decode_mel_to_wav(mel_pure, vocos, acfg, mel_mean, mel_std)
         wav_prompt = decode_mel_to_wav(mel_prompted, vocos, acfg, mel_mean, mel_std)
 
-        sf.write(str(out_dir / f"{sid}_0_orig.wav"), wav_gt_np, acfg.sample_rate)
-        sf.write(str(out_dir / f"{sid}_1_vocos_gt.wav"), wav_voc_gt, acfg.sample_rate)
-        sf.write(str(out_dir / f"{sid}_2a_prior_only.wav"), wav_prior, acfg.sample_rate)
-        sf.write(str(out_dir / f"{sid}_2_z_jepa_only.wav"), wav_pure, acfg.sample_rate)
-        sf.write(str(out_dir / f"{sid}_3_z_jepa_prompted.wav"), wav_prompt, acfg.sample_rate)
-        save_mel_comparison_plot(mel_gt, mel_prior, mel_pure, mel_prompted, sid, out_dir / f"mel_compare_{sid}.png")
+        sf.write(str(out_dir / apply_version_prefix(f"{sid}_0_orig.wav", version_tag)), wav_gt_np, acfg.sample_rate)
+        sf.write(str(out_dir / apply_version_prefix(f"{sid}_1_vocos_gt.wav", version_tag)), wav_voc_gt, acfg.sample_rate)
+        sf.write(str(out_dir / apply_version_prefix(f"{sid}_2a_prior_only.wav", version_tag)), wav_prior, acfg.sample_rate)
+        sf.write(str(out_dir / apply_version_prefix(f"{sid}_2_z_jepa_only.wav", version_tag)), wav_pure, acfg.sample_rate)
+        sf.write(str(out_dir / apply_version_prefix(f"{sid}_3_z_jepa_prompted.wav", version_tag)), wav_prompt, acfg.sample_rate)
+        save_mel_comparison_plot(
+            mel_gt,
+            mel_prior,
+            mel_pure,
+            mel_prompted,
+            sid,
+            out_dir / apply_version_prefix(f"mel_compare_{sid}.png", version_tag),
+        )
 
         rt_gt = compute_raw_wav_mel_l1(wav_gt, wav_voc_gt, frontend)
         rt_prior = compute_raw_wav_mel_l1(wav_gt, wav_prior, frontend)

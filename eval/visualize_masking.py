@@ -18,7 +18,7 @@ if str(ROOT) not in sys.path:
 
 from data.audio_frontend import AudioConfig, AudioFrontend
 from data.masking import MaskConfig, sample_batch_masks
-from data.paths import find_project_root, resolve_project_path
+from data.paths import apply_version_prefix, find_project_root, pick_next_version, resolve_project_path
 
 
 def configure_cjk_fonts() -> None:
@@ -176,6 +176,7 @@ def main() -> None:
     parser.add_argument("--config", type=str, default="configs/stage1_jepa.yaml")
     parser.add_argument("--audio", type=str, default=None, help="Optional real wav file; uses demo wave if omitted.")
     parser.add_argument("--out", type=str, default="outputs/slicing_masking_demo.png")
+    parser.add_argument("--version", type=str, default="auto", help="Version prefix tag (e.g. v2, auto).")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -204,7 +205,10 @@ def main() -> None:
     )
 
     out_path = resolve_project_path(args.out, project_root=project_root)
+    version_tag = pick_next_version(args.version, search_roots=[out_path.parent], match_suffixes=["slicing_masking_"])
+    out_path = out_path.parent / apply_version_prefix(out_path.name, version_tag)
     plot_slicing_and_masking(wav, mel, ctx_mask[0], tgt_mask[0], audio_cfg, out_path, title_suffix=suffix)
+    token_ms = 1000.0 * audio_cfg.hop_length * audio_cfg.patch_size / audio_cfg.sample_rate
     print(f"Saved visualization to: {out_path}")
     print(f"Mel shape: {tuple(mel.shape)} -> {n_tokens} tokens ({token_ms:.1f}ms/token)")
     print(f"Context tokens: {int(ctx_mask.sum())}, Target masked tokens: {int(tgt_mask.sum())} ({100.0 * tgt_mask.sum() / n_tokens:.1f}%)")

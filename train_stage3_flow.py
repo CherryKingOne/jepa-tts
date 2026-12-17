@@ -24,7 +24,14 @@ if str(ROOT) not in sys.path:
 from data.audio_frontend import AudioConfig
 from data.dataset import LanguageTemperatureSampler, Stage1AudioDataset, collate_stage1
 from data.masking import MaskConfig
-from data.paths import find_project_root, resolve_project_path
+from data.paths import (
+    apply_version_prefix,
+    find_latest_version_ckpt,
+    find_project_root,
+    pick_next_version,
+    resolve_project_path,
+    resolve_versioned_dir,
+)
 from models.blocks import select_device
 from models.checkpoint import load_checkpoint, save_checkpoint
 from models.flow_decoder import FlowDecoder, FlowDecoderConfig
@@ -74,6 +81,7 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=None)
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--version", type=str, default="auto", help="Version prefix tag (e.g. v2, v3, auto).")
     args = parser.parse_args()
 
     cfg = yaml.safe_load(resolve_project_path(args.config, project_root, prefer_existing_cwd=True).read_text(encoding="utf-8"))
@@ -95,9 +103,14 @@ def main() -> None:
     print(f"[Project Root] {project_root} | device={device}" + (f" (AMP={amp_dtype})" if use_cuda_amp else ""))
 
     # Load frozen Stage 1 Speech-JEPA Target Encoder
-    stage1_ckpt_path = resolve_project_path(
-        args.stage1_ckpt or fcfg["stage1_ckpt"], project_root=project_root, prefer_existing_cwd=True
-    )
+    if args.stage1_ckpt:
+        stage1_ckpt_path = resolve_project_path(args.stage1_ckpt, project_root=project_root, prefer_existing_cwd=True)
+    else:
+        stage1_ckpt_path, s1_tag = find_latest_version_ckpt(
+            resolve_project_path(fcfg["stage1_ckpt"], project_root=project_root),
+            requested_version="auto",
+        )
+        print(f"Auto-selected Stage 1 checkpoint: {stage1_ckpt_path} ({s1_tag or 'unversioned'})")
     s1_state, s1_meta = load_checkpoint(stage1_ckpt_path, device="cpu")
     s1_cfg = s1_meta["config"]
     mel_stats = s1_meta["mel_stats"]
@@ -165,10 +178,17 @@ def main() -> None:
     if args.max_steps is not None:
         total_steps = min(total_steps, args.max_steps)
 
-    ckpt_dir = resolve_project_path(fcfg["checkpoint_dir"], project_root)
+    ckpt_base = resolve_project_path(fcfg["checkpoint_dir"], project_root)
     out_dir = resolve_project_path(fcfg["output_dir"], project_root)
+    version_tag = pick_next_version(
+        args.version,
+        search_roots=[ckpt_base.parent, out_dir],
+        match_suffixes=[ckpt_base.name, "stage3_flow_"],
+    )
+    ckpt_dir = resolve_versioned_dir(ckpt_base, version_tag)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[Version] {version_tag or 'unversioned'} | ckpt_dir={ckpt_dir}")
 
     history: List[Dict[str, float]] = []
     global_step = 0
@@ -241,21 +261,24 @@ def main() -> None:
             )
 
         meta = {
+            "version": version_tag,
+            "stage1_ckpt": str(stage1_ckpt_path),
             "epoch": epoch,
             "global_step": global_step,
             "config": cfg,
             "mel_stats": mel_stats,
             "flow_config": flow_cfg.__dict__,
         }
-        latest_path = save_checkpoint(ckpt_dir / "latest.safetensors", flow.state_dict(), meta)
+        latest_path = save_checkpoint(ckpt_dir / apply_version_prefix("latest.safetensors", version_tag), flow.state_dict(), meta)
         if epoch % int(fcfg["save_every_epochs"]) == 0 or epoch == epochs:
-            save_checkpoint(ckpt_dir / f"epoch_{epoch:02d}.safetensors", flow.state_dict(), meta)
+            save_checkpoint(ckpt_dir / apply_version_prefix(f"epoch_{epoch:02d}.safetensors", version_tag), flow.state_dict(), meta)
 
         if args.max_steps is not None and global_step >= args.max_steps:
             break
 
-    save_flow_curve(history, out_dir / "stage3_flow_curve.png")
-    print(f"Saved Flow checkpoint to {latest_path}")
+    curve_path = out_dir / apply_version_prefix("stage3_flow_curve.png", version_tag)
+    save_flow_curve(history, curve_path)
+    print(f"Saved Flow checkpoint to {latest_path} and curve to {curve_path}")
 
 
 if __name__ == "__main__":
