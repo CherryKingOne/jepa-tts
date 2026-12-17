@@ -1,0 +1,64 @@
+# Stage 1: Speech-JEPA 无监督预训练配置文件
+
+audio:
+  sample_rate: 24000          # 24kHz 保留高频气声与唇齿音
+  n_fft: 1024
+  win_length: 1024
+  hop_length: 240             # 10ms / 帧 (100 Hz)
+  n_mels: 80
+  f_min: 0.0
+  f_max: 12000.0
+  patch_size: 4               # 4 帧 = 40ms / Token (25 Hz)
+  max_duration_sec: 15.0
+  min_duration_sec: 1.2
+
+masking:
+  mask_ratio: 0.50            # 目标遮挡比例 (~45%-55%)
+  num_infill_blocks: 3
+  min_block_tokens: 5         # 单块最短 5 Token (200ms)
+  max_block_tokens: 15        # 单块最长 15 Token (600ms)
+  future_prob: 0.30           # 30% 概率混合“末尾续写遮挡”
+  min_future_tokens: 10       # 末尾续写最短 400ms
+  max_future_tokens: 20       # 末尾续写最长 800ms
+  min_context_tokens: 4       # 至少保留的可见上下文 Token 数
+
+model:
+  dim: 256                    # 隐空间维度 (千小时级扩展可升至 512)
+  num_heads: 4                # 注意力头数 (head_dim = 64)
+  encoder_layers: 6           # 学生/老师编码器层数 (扩展可升至 12)
+  predictor_dim: 192          # 轻量预测器宽度
+  predictor_heads: 4
+  predictor_layers: 4
+  mlp_ratio: 4.0
+  dropout: 0.05
+  target_last_k_layers: 3     # 取老师最后 K 层归一化特征均值，保留韵律与语义
+
+loss:
+  beta: 1.0                   # SmoothL1 平滑阈值
+  var_weight: 1.5             # 防塌缩：通道方差下限约束权重（强于 cov，避免缩小方差作弊）
+  cov_weight: 0.02            # 防塌缩：通道协方差去相关权重
+  std_target: 0.9
+
+train:
+  batch_size: 24
+  max_crop_sec: 10.0          # 单条随机裁剪上限 (10s = 250 Tokens)，节省显存
+  epochs: 8
+  lr: 5.0e-4
+  min_lr: 1.0e-5
+  weight_decay: 0.05
+  warmup_steps: 100
+  grad_clip: 1.0
+  ema_start: 0.994
+  ema_end: 0.999
+  temperature_alpha: 0.6      # 多语种温度重采样，防止方言被淹没
+  num_workers: 0              # macOS MPS 下建议设为 0 避免多进程开销
+  log_every: 25
+  save_every_epochs: 2
+  seed: 42
+  checkpoint_dir: "checkpoints/stage1"
+  output_dir: "outputs"
+
+data:
+  manifest_path: "dataset/manifest.jsonl"
+  data_root: "dataset"
+  mel_stats_path: "dataset/mel_stats.json"
