@@ -93,9 +93,9 @@
 | **声道数** | 单声道（Mono） | 立体声混音取均值转为单声道 |
 | **切片时长范围** | `1.5 秒 ~ 15.0 秒` | 太短无法提供完整上下文遮挡块；太长显存占用呈平方级上升 |
 | **FFT 窗长 / 帧长** | `n_fft = 1024`, `win_length = 1024` | 兼顾频率分辨率与瞬态响应 |
-| **帧移 (`hop_length`)** | `240` 采样点 | `240 / 24000 = 0.01 秒`，即严格 **`10ms` 一帧（100 Hz）**，与后续切片对齐极其整洁 |
-| **梅尔频带数 (`n_mels`)** | `80`（可扩展至 `100`） | 频率范围 `0 ~ 12,000 Hz` |
-| **对数变换与归一化** | `log(clamp(mel, min=1e-5))` 后减均值除标准差 | 在训练集上统计全局 `mel_mean` 和 `mel_std`，保证输入分布稳定在 `N(0, 1)` 附近 |
+| **帧移 (`hop_length`)** | `256` 采样点 | `256 / 24000 ≈ 10.67ms` 一帧（`93.75 Hz`），严格对齐开源 24kHz Vocos 频域声码器标准 |
+| **梅尔频带数 (`n_mels`)** | `100` | 频率范围 `0 ~ 12,000 Hz`（`f_max = null`），保留细腻齿音与泛音泛频 |
+| **对数变换与归一化** | `log(clamp(mel, min=1e-7))` 后减均值除标准差 | 在训练集上统计全局 `mel_mean` 和 `mel_std`，保证输入分布稳定在 `N(0, 1)` 附近 |
 
 ---
 
@@ -105,12 +105,12 @@
 
 ```text
 原始音频 (4.0s @ 24kHz) :  [96,000]
-       │ audio_frontend.py (hop=240, 10ms/帧)
+       │ audio_frontend.py (hop=256, ~10.67ms/帧)
        ▼
-Log-Mel 频谱 `mel`      :  [T_mel=400, 80]
-       │ speech_jepa.py -> PatchEmbed (patch_size=4, 40ms/Token)
+Log-Mel 频谱 `mel`      :  [T_mel=376, 100]
+       │ speech_jepa.py -> PatchEmbed (patch_size=4, ~42.7ms/Token)
        ▼
-JEPA Token 序列         :  [N=100, D=512]
+JEPA Token 序列         :  [N=94, D=256~512]
 ```
 
 * 若音频总帧数 `T_mel` 不能被 `patch_size (4)` 整除：在尾部补静音帧（Pad）使 `T_mel % 4 == 0`，并在 `attention_mask` 中标记有效长度，避免无效尾帧参与 Loss 计算。

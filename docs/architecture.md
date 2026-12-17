@@ -79,16 +79,16 @@ flowchart LR
 人类语音的基频、共振峰、气声和辅音能量在同一时刻贯穿整个频率轴，且 TTS 生成是沿时间轴推进的，因此**采用 1D 纯时间轴切片，保留全频段信息**：
 
 ```text
-频率 (80维: 高音→低音)
+频率 (100维: 高音→低音)
  ▲  ┌──┬──┬──┬──┬──┬──┬──┬──┐
- │  │T1│T2│T3│T4│T5│T6│T7│T8│   1 个 Token = 连续 4 帧 Mel (40ms) × 全 80 维频率
+ │  │T1│T2│T3│T4│T5│T6│T7│T8│   1 个 Token = 连续 4 帧 Mel (~42.7ms) × 全 100 维频率
  │  └──┴──┴──┴──┴──┴──┴──┴──┘
  └─────────────────────────────► 时间 (Time)
 ```
 
 以 **4 秒音频（24kHz）** 为例的张量流转：
-1. `audio_frontend.py`：`[96,000]` 采样点 → 帧移 `hop_length=240`（`10ms`/帧）→ **`mel: [B, 400, 80]`**。
-2. `PatchEmbed`（`Conv1d(80, 512, kernel_size=4, stride=4)`）：每 4 帧（`40ms`）打包成 1 个 Token → **`[B, 100, 512]`**。
+1. `audio_frontend.py`：`[96,000]` 采样点 → 帧移 `hop_length=256`（`~10.67ms`/帧，标准 24kHz Vocos 对齐）→ 补齐到 `patch_size=4` 整数倍 **`mel: [B, 376, 100]`**。
+2. `PatchEmbed`（`Conv1d(100, D, kernel_size=4, stride=4)`）：每 4 帧（`~42.7ms`）打包成 1 个 Token → **`[B, 94, D]`**。
    - **为什么 40ms 合适**：一个汉字发音通常在 150~250ms，正好对应 4~6 个 Token，既压缩了序列长度，又保留了足够细的韵律与连读变化。
 
 ### 3.3 关键细节 2：考题“怎么挡”？（连续块状遮挡机制）
@@ -171,18 +171,19 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    subgraph Train["训练期：学习从噪声直奔清晰频谱的速度场"]
-        X0["纯高斯噪声 x0"] --> INT["线性插值 x_t = (1-t)x0 + t*x1"]
+    subgraph Train["训练期：PriorNet 粗轮廓 + 残差速度场精修"]
+        PRIOR["MelPriorNet: Z_hat -> 粗轮廓 mu_mel (L1 Loss)"] --> X0["先验起点 x0 = mu_mel.detach() + sigma*eps"]
+        X0 --> INT["线性插值 x_t = (1-t)x0 + t*x1"]
         X1["真实高清梅尔频谱 x1"] --> INT
-        INT --> NET["Flow 解码器 (1D U-Net 或 DiT)"]
-        COND["条件: Z_hat上采样 + 音色Prompt + 时间步t"] --> NET
-        NET --> VLOSS["拟合目标速度场 v = x1 - x0"]
+        INT --> NET["Flow 解码器 (Conv-DiT)"]
+        COND["条件: mu_mel + Z_hat上采样 + 音色Prompt + 时间步t"] --> NET
+        NET --> VLOSS["拟合残差速度场 v = x1 - x0"]
     end
 
-    subgraph Infer["推理期：10~20步精雕细琢出声"]
-        N0["采样纯噪声"] --> ODE["ODE 求解器走 10~20 步"]
+    subgraph Infer["推理期：从先验粗轮廓出发，16步精雕细琢出声"]
+        N0["x0 = mu_mel + sigma*噪声"] --> ODE["ODE 求解器走 16 步"]
         NET -.->|"每步提供方向"| ODE
-        ODE --> MEL["高清 Log-Mel 频谱 (400 x 80)"]
+        ODE --> MEL["高清 Log-Mel 频谱 (T_mel x 100)"]
         MEL --> VOC["Vocos 声码器 (ISTFT)"]
         VOC --> WAV["细腻人声 .wav"]
     end
@@ -203,8 +204,8 @@ flowchart LR
 | 模块 | 推荐基线配置 | 说明 |
 | :--- | :--- | :--- |
 | **音频采样率** | `24,000 Hz` 单声道 | 保留 8kHz~12kHz 的气声与唇齿音高频细节 |
-| **Mel 频谱** | `n_fft=1024`, `hop_length=240` (`10ms`), `n_mels=80` | 帧率正好 `100 Hz` |
-| **JEPA 切片粒度** | `patch_size=4` (`40ms`/Token, `25 Hz`) | 兼顾语义长度压缩与微韵律保留 |
+| **Mel 频谱** | `n_fft=1024`, `hop_length=256` (`~10.7ms`), `n_mels=100` | 严格对齐 24kHz Vocos 标准，帧率 `93.75 Hz` |
+| **JEPA 切片粒度** | `patch_size=4` (`~42.7ms`/Token, `23.4 Hz`) | 兼顾语义长度压缩与微韵律保留 |
 | **JEPA 遮挡策略** | 块长 `5~15` Token (`0.2s~0.6s`)，总遮挡率 `45%~55%` | 70% 中间多块挖空 + 30% 末尾续写 |
 | **隐空间维度 `D`** | `512`（起步实验可先用 `256`~`512`） | 配合 SIGReg/VICReg 防止维度塌缩 |
 | **Flow 推理步数** | 训练连续 `t ~ U(0, 1)`，推理 `16` 步 Euler / Midpoint ODE | 速度与高清细节的黄金平衡点 |

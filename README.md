@@ -11,7 +11,7 @@
 本项目面向**模型原理研究与从 0 预训练实验**，明确拒绝 DDD（领域驱动设计）式的重型分层抽象（如 Repository / Service / Factory 嵌套），坚持以下原则：
 
 1. **数据流直出，单文件自洽**：顺着 `原始数据 → 张量 → 切块 → 遮挡 → 网络 → Loss` 直白组织代码，打开一个模块或训练脚本即可从头看到尾。
-2. **显式标注张量形状**：所有模型前向传播代码的关键步骤均在注释中写明张量维度（例如 `# [B, 400, 80] -> [B, 100, 512]`）。
+2. **显式标注张量形状**：所有模型前向传播代码的关键步骤均在注释中写明张量维度（例如 `# [B, 376, 100] -> [B, 94, 512]`）。
 3. **阶段解耦，独立可测**：每个阶段均可单独验收与试听，避免端到端耦合后无法定位瓶颈。
 4. **原生支持方案 A/B 公平对比**：通过配置文件切换文本端方案（方案 1：纯从 0 训练音素编码器 vs 方案 2：音素 + 冻结 Qwen 语境特征），保持下游模型结构完全一致。
 
@@ -58,11 +58,11 @@ jepa-tts/
 │   ├── losses.py                    # 阶段1 Loss：隐空间预测误差 + 防塌缩正则(SIGReg/VICReg)
 │   ├── text_encoders.py             # 【方案1 & 2对比点】PhonemeEncoder 与 PhonemeQwenEncoder（输出形状一致）
 │   ├── text2jepa.py                 # 阶段2核心：音素时长对齐(MAS/Duration) + 预测脑内JEPA特征
-│   ├── flow_decoder.py              # 阶段3核心：条件流匹配网络（JEPA特征 + 音色 -> 高清Mel频谱）
-│   └── vocoder.py                   # 波形还原：轻量化 Vocos（频域ISTFT直出波形）或加载预训练权重
+│   ├── flow_decoder.py              # 阶段3核心：PriorNet粗轮廓 + 条件流匹配（JEPA特征 + 音色 -> 高清Mel频谱）
+│   └── vocoder.py                   # 波形还原：Vocos（预训练24kHz转safetensors 或 MR-STFT+MPD 从0训练）
 │
 ├── train_stage1_jepa.py             # 阶段1训练脚本（单文件直白循环，从头看到尾）
-├── train_vocoder.py                 # 从0训练 Vocos 频域声码器（STFT+Mel+MRD判别器）
+├── train_vocoder.py                 # 从0训练 Vocos 频域声码器（MR-STFT + Multi-Period 判别器）
 ├── train_stage2_text2jepa.py        # 阶段2训练脚本（传入 v1 或 v2 的 yaml 即可一键跑对比实验）
 ├── train_stage3_flow.py             # 阶段3训练脚本（条件流匹配声学解码器）
 │
@@ -116,10 +116,11 @@ uv run python train_stage1_jepa.py --config configs/stage1_jepa.yaml --batch-siz
 # 4. 验收 Stage 1 特征（检查是否塌缩 + 语言/说话人线性探针 + PCA 可视化）
 uv run python eval/probe_jepa.py
 
-# 5. 训练 Vocos 声码器与 Stage 3 Flow Matching 解码器（里程碑 2 重建听感验收）
-uv run python train_vocoder.py --config configs/stage3_flow.yaml --steps 3000 --num-workers 4
+# 5. Stage 3 Prior-Guided Flow Matching 解码器训练 & 里程碑 2 重建验收（自动拉取 24kHz 预训练 Vocos；如需从 0 训练声码器可另跑 train_vocoder.py）
 uv run python train_stage3_flow.py --config configs/stage3_flow.yaml --batch-size 32 --num-workers 4 --amp
 uv run python eval/test_reconstruct.py
+# 可选：若想从 0 训练 Vocos（含 Multi-Period + Multi-Res STFT 判别器）：
+# uv run python train_vocoder.py --config configs/stage3_flow.yaml --steps 5000 --num-workers 4
 
 # 6. 代码规范检查（禁止函数与类使用 _ 开头）
 uv run python .agents/skills/no-leading-underscore-names/scripts/check_leading_underscore.py

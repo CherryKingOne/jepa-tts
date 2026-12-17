@@ -1,28 +1,35 @@
-"""From-scratch Vocos frequency-domain neural vocoder, MRD discriminator, and STFT losses."""
+"""Vocos frequency-domain neural vocoder, MR-STFT + MPD discriminators, STFT losses, and pretrained 24kHz loader."""
 
-from dataclasses import dataclass
-from typing import List, Tuple
+from dataclasses import asdict, dataclass
+from pathlib import Path
+import tempfile
+from typing import Any, Dict, List, Optional, Tuple
 
+import requests
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torchaudio
 
 from data.audio_frontend import AudioConfig
+from models.checkpoint import load_checkpoint, save_checkpoint
+
+PRETRAINED_VOCOS_URL = "https://modelscope.cn/models/pengzhendong/vocos-mel-24khz/resolve/master/pytorch_model.bin"
 
 
 @dataclass
 class VocosConfig:
     """Architecture hyperparameters for Vocos."""
 
-    n_mels: int = 80
+    n_mels: int = 100
     n_fft: int = 1024
     win_length: int = 1024
-    hop_length: int = 240
-    dim: int = 256
-    intermediate_dim: int = 768
+    hop_length: int = 256
+    dim: int = 512
+    intermediate_dim: int = 1536
     num_layers: int = 8
     kernel_size: int = 7
+    expects_normalized: bool = True
 
 
 class ConvNeXtBlock1D(nn.Module):
@@ -106,8 +113,10 @@ class Vocos(nn.Module):
 
     def forward(self, mel: torch.Tensor, is_normalized: bool = True) -> torch.Tensor:
         """Convert Log-Mel [B, T_mel, n_mels] -> waveform [B, T_wav]."""
-        if not is_normalized:
+        if self.cfg.expects_normalized and not is_normalized:
             mel = (mel - self.mel_mean) / torch.clamp(self.mel_std, min=1e-5)
+        elif not self.cfg.expects_normalized and is_normalized:
+            mel = mel * torch.clamp(self.mel_std, min=1e-5) + self.mel_mean
         x = self.embed(mel.transpose(1, 2))  # [B, dim, T]
         x = self.norm(x.transpose(1, 2)).transpose(1, 2)
         for blk in self.convnext:
@@ -168,8 +177,8 @@ class MultiResSTFTDiscriminator(nn.Module):
         super().__init__()
         self.discriminators = nn.ModuleList(
             [
-                STFTDiscriminator1D(n_fft=512, hop_length=120, win_length=512),
-                STFTDiscriminator1D(n_fft=1024, hop_length=240, win_length=1024),
+                STFTDiscriminator1D(n_fft=512, hop_length=128, win_length=512),
+                STFTDiscriminator1D(n_fft=1024, hop_length=256, win_length=1024),
             ]
         )
 
@@ -187,10 +196,82 @@ class MultiResSTFTDiscriminator(nn.Module):
         return real_outs, fake_outs, real_fmaps, fake_fmaps
 
 
+class PeriodDiscriminator1D(nn.Module):
+    """Fast 1D periodic waveform discriminator folding time by integer period p."""
+
+    def __init__(self, period: int) -> None:
+        super().__init__()
+        self.period = period
+        self.convs = nn.ModuleList(
+            [
+                nn.Conv1d(1, 32, kernel_size=5, stride=3, padding=2),
+                nn.Conv1d(32, 64, kernel_size=5, stride=3, padding=2),
+                nn.Conv1d(64, 128, kernel_size=5, stride=3, padding=2),
+                nn.Conv1d(128, 256, kernel_size=3, stride=1, padding=1),
+            ]
+        )
+        self.conv_post = nn.Conv1d(256, 1, kernel_size=3, padding=1)
+
+    def forward(self, wav: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        bsz, n_samples = wav.shape
+        p = self.period
+        rem = n_samples % p
+        if rem != 0:
+            wav = F.pad(wav, (0, p - rem), mode="reflect")
+            n_samples = wav.size(1)
+        # Group each phase offset 0..p-1 into the batch axis so Conv1d shares weights identically to (k,1) Conv2d
+        x = wav.view(bsz, n_samples // p, p).transpose(1, 2).reshape(bsz * p, 1, n_samples // p)
+        fmap: List[torch.Tensor] = []
+        for conv in self.convs:
+            x = F.leaky_relu(conv(x), 0.1)
+            fmap.append(x.view(bsz, p * x.size(1), x.size(2)))
+        logits = self.conv_post(x)
+        fmap.append(logits.view(bsz, p * logits.size(1), logits.size(2)))
+        return logits.view(bsz, -1), fmap
+
+
+class MultiPeriodDiscriminator(nn.Module):
+    """Multi-period waveform discriminator eliminating periodic glottal buzz."""
+
+    def __init__(self, periods: Tuple[int, ...] = (2, 3, 5, 7)) -> None:
+        super().__init__()
+        self.discriminators = nn.ModuleList([PeriodDiscriminator1D(p) for p in periods])
+
+    def forward_single(self, wav: torch.Tensor) -> Tuple[List[torch.Tensor], List[List[torch.Tensor]]]:
+        outs, fmaps = [], []
+        for disc in self.discriminators:
+            out, fm = disc(wav)
+            outs.append(out)
+            fmaps.append(fm)
+        return outs, fmaps
+
+
+class VocosDiscriminator(nn.Module):
+    """Combined MR-STFT + Multi-Period discriminator for balanced phase and harmonicity."""
+
+    def __init__(self, use_mpd: bool = True, periods: Tuple[int, ...] = (2, 3, 5, 7)) -> None:
+        super().__init__()
+        self.mrd = MultiResSTFTDiscriminator()
+        self.mpd = MultiPeriodDiscriminator(periods=periods) if use_mpd else None
+
+    def forward_single(self, wav: torch.Tensor) -> Tuple[List[torch.Tensor], List[List[torch.Tensor]]]:
+        outs, fmaps = self.mrd.forward_single(wav)
+        if self.mpd is not None:
+            p_outs, p_fmaps = self.mpd.forward_single(wav)
+            outs.extend(p_outs)
+            fmaps.extend(p_fmaps)
+        return outs, fmaps
+
+    def forward(self, real_wav: torch.Tensor, fake_wav: torch.Tensor) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[List[torch.Tensor]], List[List[torch.Tensor]]]:
+        real_outs, real_fmaps = self.forward_single(real_wav)
+        fake_outs, fake_fmaps = self.forward_single(fake_wav)
+        return real_outs, fake_outs, real_fmaps, fake_fmaps
+
+
 class MultiResSTFTLoss(nn.Module):
     """Spectral convergence + log-magnitude L1 loss across multiple STFT resolutions."""
 
-    def __init__(self, resolutions: Tuple[Tuple[int, int, int], ...] = ((512, 120, 512), (1024, 240, 1024), (2048, 480, 2048))) -> None:
+    def __init__(self, resolutions: Tuple[Tuple[int, int, int], ...] = ((512, 128, 512), (1024, 256, 1024), (2048, 512, 2048))) -> None:
         super().__init__()
         self.resolutions = resolutions
         for i, (_, _, win_len) in enumerate(resolutions):
@@ -232,3 +313,113 @@ def mel_to_wav_griffin_lim(mel: torch.Tensor, audio_cfg: AudioConfig, n_iter: in
     ).to(device)
     spec = inv_mel(lin_mel)
     return gl(spec)
+
+
+def remap_pretrained_vocos_state(raw_state: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    """Map ModelScope/Charactr vocos-mel-24khz keys onto our Vocos module names."""
+    mapped: Dict[str, torch.Tensor] = {}
+    for key, tensor in raw_state.items():
+        if key.startswith("feature_extractor.") or key == "head.istft.window":
+            continue
+        if key.startswith("backbone.final_layer_norm."):
+            new_key = "final_norm." + key[len("backbone.final_layer_norm.") :]
+        elif key.startswith("backbone."):
+            new_key = key[len("backbone.") :]
+        elif key.startswith("head.out."):
+            new_key = key
+        else:
+            continue
+        mapped[new_key] = tensor
+    return mapped
+
+
+def download_pretrained_vocos_24khz(
+    out_path: Path,
+    mel_mean: float = 0.0,
+    mel_std: float = 1.0,
+    url: str = PRETRAINED_VOCOS_URL,
+) -> Path:
+    """Download ModelScope 24kHz Vocos weights and convert cleanly to .safetensors."""
+    cfg = VocosConfig(
+        n_mels=100,
+        n_fft=1024,
+        win_length=1024,
+        hop_length=256,
+        dim=512,
+        intermediate_dim=1536,
+        num_layers=8,
+        kernel_size=7,
+        expects_normalized=False,
+    )
+    print(f"Downloading pretrained Vocos-24kHz from ModelScope -> {out_path} ...")
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        bin_path = Path(tmp_dir) / "pytorch_model.bin"
+        resp = requests.get(url, stream=True, timeout=60)
+        resp.raise_for_status()
+        with open(bin_path, "wb") as f:
+            for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    f.write(chunk)
+        raw_state = torch.load(bin_path, map_location="cpu", weights_only=True)
+
+    mapped = remap_pretrained_vocos_state(raw_state)
+    vocos = Vocos(cfg, mel_mean=mel_mean, mel_std=mel_std)
+    missing, unexpected = vocos.load_state_dict(mapped, strict=False)
+    if unexpected or set(missing) != {"mel_mean", "mel_std"}:
+        raise RuntimeError(f"Unexpected pretrained Vocos state mismatch: missing={missing}, unexpected={unexpected}")
+
+    meta = {
+        "source": "modelscope:pengzhendong/vocos-mel-24khz",
+        "expects_normalized": False,
+        "vocoder_config": asdict(cfg),
+        "audio": {
+            "sample_rate": 24000,
+            "n_fft": 1024,
+            "win_length": 1024,
+            "hop_length": 256,
+            "n_mels": 100,
+            "f_min": 0.0,
+            "f_max": None,
+            "log_min": 1e-7,
+        },
+        "mel_stats": {"mel_mean": float(mel_mean), "mel_std": float(mel_std)},
+    }
+    return save_checkpoint(out_path, vocos.state_dict(), meta)
+
+
+def load_vocos_checkpoint(
+    ckpt_path: Path,
+    device: torch.device,
+    mel_stats: Optional[Dict[str, float]] = None,
+) -> Tuple[Vocos, Dict[str, Any]]:
+    """Load either a from-scratch or pretrained .safetensors Vocos checkpoint."""
+    state, meta = load_checkpoint(ckpt_path, device="cpu")
+    meta_cfg = meta.get("config", {})
+    vcfg = meta.get("vocoder_config") or meta_cfg.get("vocoder", {})
+    acfg = meta.get("audio") or meta_cfg.get("audio", {})
+    expects_normalized = bool(
+        meta.get("expects_normalized", vcfg.get("expects_normalized", True))
+    )
+    voc_cfg = VocosConfig(
+        n_mels=int(vcfg.get("n_mels", acfg.get("n_mels", 100))),
+        n_fft=int(vcfg.get("n_fft", acfg.get("n_fft", 1024))),
+        win_length=int(vcfg.get("win_length", acfg.get("win_length", 1024))),
+        hop_length=int(vcfg.get("hop_length", acfg.get("hop_length", 256))),
+        dim=int(vcfg.get("dim", 512)),
+        intermediate_dim=int(vcfg.get("intermediate_dim", 1536)),
+        num_layers=int(vcfg.get("num_layers", 8)),
+        kernel_size=int(vcfg.get("kernel_size", 7)),
+        expects_normalized=expects_normalized,
+    )
+    ckpt_stats = meta.get("mel_stats", {})
+    vocos = Vocos(
+        voc_cfg,
+        mel_mean=float(ckpt_stats.get("mel_mean", 0.0)),
+        mel_std=float(ckpt_stats.get("mel_std", 1.0)),
+    ).to(device)
+    vocos.load_state_dict(state, strict=True)
+    if mel_stats is not None and not expects_normalized:
+        vocos.mel_mean.fill_(float(mel_stats["mel_mean"]))
+        vocos.mel_std.fill_(float(mel_stats["mel_std"]))
+    vocos.eval()
+    return vocos, meta

@@ -4,11 +4,12 @@ audio:
   sample_rate: 24000          # 24kHz 保留高频气声与唇齿音
   n_fft: 1024
   win_length: 1024
-  hop_length: 240             # 10ms / 帧 (100 Hz)
-  n_mels: 80
+  hop_length: 256             # 对齐 24kHz Vocos 标准 (~10.67ms/帧, 93.75 Hz)
+  n_mels: 100
   f_min: 0.0
-  f_max: 12000.0
-  patch_size: 4               # 4 帧 = 40ms / Token (25 Hz)
+  f_max: null
+  log_min: 1.0e-7
+  patch_size: 4               # 4 帧 = ~42.7ms / Token (23.4 Hz)
   max_duration_sec: 15.0
   min_duration_sec: 1.2
 

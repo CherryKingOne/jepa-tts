@@ -45,12 +45,16 @@ def save_flow_curve(history: List[Dict[str, float]], out_path: Path) -> None:
     plt.rcParams["axes.unicode_minus"] = False
 
     steps = [h["step"] for h in history]
-    losses = [h["loss"] for h in history]
+    cfm_losses = [h["cfm_loss"] for h in history]
+    prior_losses = [h["prior_loss"] for h in history]
+    recon_losses = [h.get("recon_loss", 0.0) for h in history]
     fig, ax = plt.subplots(figsize=(7.5, 4.2), dpi=150)
-    ax.plot(steps, losses, color="#2563EB", linewidth=1.6, label="CFM Velocity MSE")
-    ax.set_title("Stage 3 Flow Matching 损失曲线")
+    ax.plot(steps, cfm_losses, color="#2563EB", linewidth=1.6, label="CFM Velocity MSE")
+    ax.plot(steps, prior_losses, color="#10B981", linewidth=1.6, label="PriorNet Mel L1")
+    ax.plot(steps, recon_losses, color="#F59E0B", linewidth=1.5, label="Endpoint Recon L1")
+    ax.set_title("Stage 3 Prior-Guided Flow Matching 损失曲线")
     ax.set_xlabel("Step")
-    ax.set_ylabel("MSE Loss")
+    ax.set_ylabel("Loss")
     ax.legend()
     ax.grid(alpha=0.25)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -140,6 +144,9 @@ def main() -> None:
         mlp_ratio=float(fcfg["mlp_ratio"]),
         dropout=float(fcfg["dropout"]),
         sigma_min=float(fcfg["sigma_min"]),
+        prior_sigma=float(fcfg.get("prior_sigma", 0.25)),
+        prior_loss_weight=float(fcfg.get("prior_loss_weight", 1.0)),
+        recon_loss_weight=float(fcfg.get("recon_loss_weight", 0.5)),
         prompt_prob=float(fcfg["prompt_prob"]),
         min_prompt_ratio=float(fcfg["min_prompt_ratio"]),
         max_prompt_ratio=float(fcfg["max_prompt_ratio"]),
@@ -168,6 +175,8 @@ def main() -> None:
     for epoch in range(1, epochs + 1):
         flow.train()
         ep_loss = 0.0
+        ep_cfm = 0.0
+        ep_prior = 0.0
         ep_batches = 0
 
         for batch in loader:
@@ -178,7 +187,7 @@ def main() -> None:
             for pg in optimizer.param_groups:
                 pg["lr"] = lr
 
-            mel = batch["mel"].to(device, non_blocking=True)          # [B, T_mel, 80]
+            mel = batch["mel"].to(device, non_blocking=True)          # [B, T_mel, n_mels]
             pad_mask = batch["pad_mask"].to(device, non_blocking=True)  # [B, N]
             mel_valid_mask = pad_mask.repeat_interleave(acfg.patch_size, dim=1)  # [B, T_mel]
 
@@ -187,7 +196,7 @@ def main() -> None:
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda_amp):
-                loss = flow.compute_loss(x1=mel, z_jepa=z_jepa, mel_valid_mask=mel_valid_mask)
+                loss, metrics = flow.compute_loss(x1=mel, z_jepa=z_jepa, mel_valid_mask=mel_valid_mask)
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
@@ -198,17 +207,32 @@ def main() -> None:
             global_step += 1
             loss_val = float(loss.item())
             ep_loss += loss_val
+            ep_cfm += metrics["cfm_loss"]
+            ep_prior += metrics["prior_loss"]
             ep_batches += 1
 
             if global_step == 1 or global_step % int(fcfg["log_every"]) == 0 or global_step == total_steps:
-                history.append({"step": global_step, "lr": lr, "loss": loss_val})
+                history.append(
+                    {
+                        "step": global_step,
+                        "lr": lr,
+                        "loss": loss_val,
+                        "cfm_loss": metrics["cfm_loss"],
+                        "prior_loss": metrics["prior_loss"],
+                        "recon_loss": metrics["recon_loss"],
+                    }
+                )
                 print(
                     f"ep {epoch:02d}/{epochs:02d} | step {global_step:04d}/{total_steps:04d} | "
-                    f"cfm_loss={loss_val:.4f} | lr={lr:.2e} | {time.time() - t_start:.1f}s"
+                    f"total={loss_val:.4f} (cfm={metrics['cfm_loss']:.4f}, prior={metrics['prior_loss']:.4f}, recon={metrics['recon_loss']:.4f}) | "
+                    f"lr={lr:.2e} | {time.time() - t_start:.1f}s"
                 )
 
         if ep_batches > 0:
-            print(f"--- Epoch {epoch:02d} avg cfm_loss: {ep_loss / ep_batches:.4f} ---")
+            print(
+                f"--- Epoch {epoch:02d} avg total={ep_loss / ep_batches:.4f} "
+                f"(cfm={ep_cfm / ep_batches:.4f}, prior={ep_prior / ep_batches:.4f}) ---"
+            )
 
         meta = {
             "epoch": epoch,

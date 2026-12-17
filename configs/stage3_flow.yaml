@@ -4,11 +4,12 @@ audio:
   sample_rate: 24000
   n_fft: 1024
   win_length: 1024
-  hop_length: 240             # 10ms / 帧 (100 Hz)
-  n_mels: 80
+  hop_length: 256             # 对齐 24kHz Vocos 标准 (~10.67ms/帧)
+  n_mels: 100
   f_min: 0.0
-  f_max: 12000.0
-  patch_size: 4               # 与 Stage 1 对齐: 40ms / JEPA Token (25 Hz)
+  f_max: null
+  log_min: 1.0e-7
+  patch_size: 4               # 与 Stage 1 对齐: 4 帧 / JEPA Token
   min_duration_sec: 1.2
   max_duration_sec: 15.0
 
@@ -48,6 +49,8 @@ flow:
   max_prompt_ratio: 0.35
   cfg_drop_prob: 0.10         # 10% 丢弃 Z_jepa 条件，支持推理期 Classifier-Free Guidance
   # Flow 训练参数 (默认适配本地低显存快速验证；NVIDIA GPU 服务器可传 --batch-size 32 --num-workers 4 --amp)
+  prior_sigma: 0.25           # 匹配 PriorNet 约 0.18 的残差尺度，避免在干净轮廓上再叠加过大高斯颗粒噪点
+  recon_loss_weight: 0.5      # 终点 x1_hat = x_t + (1-t)*v_pred 约束，消除静音谷与高频的残余噪点
   batch_size: 8
   max_crop_sec: 6.0
   epochs: 8
@@ -61,9 +64,10 @@ flow:
   log_every: 25
   save_every_epochs: 3
   infer_steps: 16             # ODE Midpoint 推理步数
-  cfg_scale: 1.8
+  cfg_scale: 1.2
   seed: 42
   stage1_ckpt: "checkpoints/stage1/latest.safetensors"
+  vocoder_ckpt: "checkpoints/vocoder/pretrained_24khz.safetensors"
   checkpoint_dir: "checkpoints/stage3_flow"
   output_dir: "outputs"
 

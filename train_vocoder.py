@@ -1,4 +1,4 @@
-"""From-scratch Vocos neural vocoder trainer aligned with AudioFrontend (24kHz, hop=240, 80-mel)."""
+"""From-scratch Vocos neural vocoder trainer aligned with AudioFrontend (24kHz, hop=256, 100-mel)."""
 
 import argparse
 import json
@@ -26,7 +26,7 @@ from data.dataset import LanguageTemperatureSampler, load_manifest
 from data.paths import find_project_root, resolve_project_path
 from models.blocks import select_device
 from models.checkpoint import save_checkpoint
-from models.vocoder import MultiResSTFTDiscriminator, MultiResSTFTLoss, Vocos, VocosConfig
+from models.vocoder import MultiResSTFTLoss, Vocos, VocosConfig, VocosDiscriminator
 
 
 class VocoderCropDataset(Dataset):
@@ -142,7 +142,7 @@ def main() -> None:
         kernel_size=int(vcfg["kernel_size"]),
     )
     gen = Vocos(voc_cfg, mel_mean=mel_stats["mel_mean"], mel_std=mel_stats["mel_std"]).to(device)
-    disc = MultiResSTFTDiscriminator().to(device)
+    disc = VocosDiscriminator(use_mpd=True).to(device)
     stft_loss_fn = MultiResSTFTLoss().to(device)
 
     disc_lr_ratio = float(vcfg.get("disc_lr_ratio", 0.2))
@@ -169,7 +169,7 @@ def main() -> None:
 
         wav_real = wav_real.to(device)  # [B, T_wav]
         with torch.no_grad():
-            mel_real = torch.log(torch.clamp(mel_transform(wav_real), min=1e-5)).transpose(1, 2)  # [B, T_frames, 80]
+            mel_real = torch.log(torch.clamp(mel_transform(wav_real), min=acfg.log_min)).transpose(1, 2)  # [B, T_frames, n_mels]
 
         wav_fake = gen(mel_real, is_normalized=False)
         min_len = min(wav_real.size(1), wav_fake.size(1))
@@ -190,7 +190,7 @@ def main() -> None:
             d_loss_val = float(d_loss.item())
 
         # 2. Generator step
-        mel_fake = torch.log(torch.clamp(mel_transform(wav_fake), min=1e-5)).transpose(1, 2)
+        mel_fake = torch.log(torch.clamp(mel_transform(wav_fake), min=acfg.log_min)).transpose(1, 2)
         mel_l1 = F.l1_loss(mel_fake, mel_real)
         mr_stft = stft_loss_fn(wav_fake, wav_real)
         g_loss = float(vcfg["mel_loss_weight"]) * mel_l1 + float(vcfg["stft_loss_weight"]) * mr_stft

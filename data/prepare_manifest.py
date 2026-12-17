@@ -523,6 +523,32 @@ def allocate_counts(mode: str, total: int) -> Dict[str, int]:
     return counts
 
 
+def write_dataset_stats(all_records: List[Dict[str, Any]], out_root: Path) -> Dict[str, Any]:
+    """Compute mel_stats.json and stats.json for an existing list of manifest records."""
+    mel_stats = compute_mel_stats(all_records, out_root) if all_records else {"mel_mean": 0.0, "mel_std": 1.0}
+    (out_root / "mel_stats.json").write_text(json.dumps(mel_stats, indent=2), encoding="utf-8")
+
+    by_lang: Dict[str, Dict[str, Any]] = {}
+    for rec in all_records:
+        lg = rec["language"]
+        entry = by_lang.setdefault(lg, {"count": 0, "hours": 0.0, "speakers": set()})
+        entry["count"] += 1
+        entry["hours"] += rec["duration"] / 3600.0
+        entry["speakers"].add(rec["speaker"])
+
+    summary = {
+        "total_clips": len(all_records),
+        "total_hours": round(sum(v["hours"] for v in by_lang.values()), 3),
+        "mel_stats": mel_stats,
+        "by_language": {
+            k: {"count": v["count"], "hours": round(v["hours"], 3), "speakers": len(v["speakers"])}
+            for k, v in sorted(by_lang.items())
+        },
+    }
+    (out_root / "stats.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    return summary
+
+
 def main() -> None:
     project_root = find_project_root(Path(__file__))
     parser = argparse.ArgumentParser(description="Download, clean, and prepare JEPA-TTS dataset manifest.")
@@ -534,11 +560,32 @@ def main() -> None:
         default="dataset",
         help="Output dataset dir (relative paths always resolve inside project root)",
     )
+    parser.add_argument(
+        "--recompute-stats",
+        action="store_true",
+        help="Skip downloading and recompute mel_stats.json / stats.json from existing manifest.jsonl",
+    )
     args = parser.parse_args()
 
     out_root = resolve_project_path(args.out_dir, project_root=project_root)
     print(f"[Project Root] {project_root}")
     print(f"[Dataset Dir]  {out_root}")
+    manifest_path = out_root / "manifest.jsonl"
+
+    if args.recompute_stats:
+        if not manifest_path.exists():
+            raise FileNotFoundError(f"Cannot recompute stats: {manifest_path} does not exist.")
+        all_records = [
+            json.loads(line)
+            for line in manifest_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        print(f"Recomputing Mel & dataset stats from {len(all_records)} existing records...")
+        summary = write_dataset_stats(all_records, out_root)
+        print("\n=== Recomputed Dataset Statistics ===")
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return
+
     tmp_dir = out_root / "_tmp"
     out_root.mkdir(parents=True, exist_ok=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -566,33 +613,11 @@ def main() -> None:
 
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    manifest_path = out_root / "manifest.jsonl"
     with open(manifest_path, "w", encoding="utf-8") as f:
         for rec in all_records:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-    mel_stats = compute_mel_stats(all_records, out_root) if all_records else {"mel_mean": 0.0, "mel_std": 1.0}
-    (out_root / "mel_stats.json").write_text(json.dumps(mel_stats, indent=2), encoding="utf-8")
-
-    # Summary statistics
-    by_lang: Dict[str, Dict[str, Any]] = {}
-    for rec in all_records:
-        lg = rec["language"]
-        entry = by_lang.setdefault(lg, {"count": 0, "hours": 0.0, "speakers": set()})
-        entry["count"] += 1
-        entry["hours"] += rec["duration"] / 3600.0
-        entry["speakers"].add(rec["speaker"])
-
-    summary = {
-        "total_clips": len(all_records),
-        "total_hours": round(sum(v["hours"] for v in by_lang.values()), 3),
-        "mel_stats": mel_stats,
-        "by_language": {
-            k: {"count": v["count"], "hours": round(v["hours"], 3), "speakers": len(v["speakers"])}
-            for k, v in sorted(by_lang.items())
-        },
-    }
-    (out_root / "stats.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    summary = write_dataset_stats(all_records, out_root)
     print("\n=== Dataset Preparation Summary ===")
     print(json.dumps(summary, indent=2, ensure_ascii=False))
 

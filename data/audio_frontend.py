@@ -12,15 +12,16 @@ import torchaudio
 
 @dataclass
 class AudioConfig:
-    """Audio and Log-Mel spectrogram parameters."""
+    """Audio and Log-Mel spectrogram parameters aligned with 24kHz Vocos standard."""
 
     sample_rate: int = 24000
     n_fft: int = 1024
     win_length: int = 1024
-    hop_length: int = 240
-    n_mels: int = 80
+    hop_length: int = 256
+    n_mels: int = 100
     f_min: float = 0.0
-    f_max: float = 12000.0
+    f_max: Optional[float] = None
+    log_min: float = 1e-7
     patch_size: int = 4
     min_duration_sec: float = 1.2
     max_duration_sec: float = 15.0
@@ -75,7 +76,7 @@ class AudioFrontend:
             wav = wav.unsqueeze(0)
         # [1, n_mels, T_frames] -> [T_frames, n_mels]
         mel = self.mel_transform(wav).squeeze(0).transpose(0, 1)
-        mel = torch.log(torch.clamp(mel, min=1e-5))
+        mel = torch.log(torch.clamp(mel, min=self.cfg.log_min))
 
         if apply_norm:
             mel = (mel - self.mel_mean) / max(self.mel_std, 1e-5)

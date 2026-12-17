@@ -122,7 +122,7 @@ def plot_slicing_and_masking(
             )
     ax1.set_xlim(0, duration_sec)
     ax1.set_ylim(0, n_mels)
-    ax1.set_ylabel("Mel 频带 (80维)")
+    ax1.set_ylabel(f"Mel 频带 ({n_mels}维)")
     ax1.set_title(
         f"2. Log-Mel 频谱与 1D 时间切块（白色竖线每 {token_ms:.0f}ms 切 1 Token，共 {n_tokens} 块；亮蓝遮罩=被挡住考题）",
         loc="left", fontsize=11, fontweight="bold",
@@ -206,7 +206,7 @@ def main() -> None:
     out_path = resolve_project_path(args.out, project_root=project_root)
     plot_slicing_and_masking(wav, mel, ctx_mask[0], tgt_mask[0], audio_cfg, out_path, title_suffix=suffix)
     print(f"Saved visualization to: {out_path}")
-    print(f"Mel shape: {tuple(mel.shape)} -> {n_tokens} tokens ({audio_cfg.patch_size * 10}ms/token)")
+    print(f"Mel shape: {tuple(mel.shape)} -> {n_tokens} tokens ({token_ms:.1f}ms/token)")
     print(f"Context tokens: {int(ctx_mask.sum())}, Target masked tokens: {int(tgt_mask.sum())} ({100.0 * tgt_mask.sum() / n_tokens:.1f}%)")
 
 
