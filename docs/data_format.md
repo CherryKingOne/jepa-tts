@@ -72,7 +72,7 @@
   "speaker": "zhangsan",
   "language": "zh",
   "duration": 4.02,
-  "qwen_feat_path": "cache/qwen_feats/0001.pt"
+  "qwen_feat_path": "cache/qwen_feats/0001.safetensors"
 }
 ```
 
@@ -145,13 +145,10 @@ JEPA Token 序列         :  [N=100, D=512]
 
 为保证与方案 1 公平对比且不占用大量训练显存，使用冻结的 Qwen 模型预先对每条 `text` 抽取一次特征并存盘：
 
-* 抽取方式：将原始 `text` 送入冻结 Qwen（例如取倒数第 2 层或最后一层 `hidden_states`），保存为半精度浮点张量（`float16` / `bfloat16`）至 `cache/qwen_feats/{id}.pt`。
-* 单个缓存文件结构：
+* 抽取方式：将原始 `text` 送入冻结 Qwen（例如取倒数第 2 层或最后一层 `hidden_states`），保存为半精度浮点张量（`float16` / `bfloat16`）至 `cache/qwen_feats/{id}.safetensors`。
+* 单个缓存文件结构（张量 + metadata）：
   ```python
-  {
-      "id": "0001",
-      "text": "今天天气真不错，我们去散步吧。",
-      "qwen_hidden": Tensor,  # shape: [L_qwen, D_qwen]，如 [14, 1024]
-  }
+  # tensors: {"qwen_hidden": Tensor}  # shape: [L_qwen, D_qwen]，如 [14, 1024]
+  # metadata: {"id": "0001", "text": "今天天气真不错，我们去散步吧。"}
   ```
 * 训练 Stage 2 方案 2 时，`dataset.py` 直接按 `qwen_feat_path` 读取张量，无需在训练显存中常驻大语言模型。

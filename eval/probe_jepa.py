@@ -23,15 +23,9 @@ if str(ROOT) not in sys.path:
 from data.audio_frontend import AudioConfig
 from data.dataset import Stage1AudioDataset
 from data.paths import find_project_root, resolve_project_path
+from models.blocks import select_device
+from models.checkpoint import load_checkpoint
 from models.speech_jepa import SpeechJEPA, SpeechJEPAConfig
-
-
-def select_device() -> torch.device:
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
 
 
 def collate_full_mel(batch: List[dict], patch_size: int, n_mels: int) -> dict:
@@ -144,7 +138,7 @@ def save_probe_report(
 def main() -> None:
     project_root = find_project_root(Path(__file__))
     parser = argparse.ArgumentParser(description="Probe Stage 1 Speech-JEPA representations.")
-    parser.add_argument("--ckpt", type=str, default="checkpoints/stage1/latest.pt")
+    parser.add_argument("--ckpt", type=str, default="checkpoints/stage1/latest.safetensors")
     parser.add_argument("--max-clips", type=int, default=1200, help="Max clips to evaluate for speed.")
     parser.add_argument("--out", type=str, default="outputs/stage1_probe_report.png")
     args = parser.parse_args()
@@ -153,14 +147,14 @@ def main() -> None:
     out_path = resolve_project_path(args.out, project_root=project_root)
 
     device = select_device()
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    cfg = ckpt["config"]
-    mel_stats = ckpt["mel_stats"]
+    state_dict, meta = load_checkpoint(ckpt_path, device="cpu")
+    cfg = meta["config"]
+    mel_stats = meta["mel_stats"]
 
     audio_cfg = AudioConfig(**cfg["audio"])
     model_cfg = SpeechJEPAConfig(n_mels=audio_cfg.n_mels, patch_size=audio_cfg.patch_size, **cfg["model"])
     model = SpeechJEPA(model_cfg).to(device)
-    model.load_state_dict(ckpt["model_state"])
+    model.load_state_dict(state_dict)
     model.eval()
 
     dataset = Stage1AudioDataset(

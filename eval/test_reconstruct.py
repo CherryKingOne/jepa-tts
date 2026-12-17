@@ -1,0 +1,209 @@
+"""Milestone 2 verification: bypass text and test Z_jepa -> Flow Matching -> Vocos reconstruction."""
+
+import argparse
+from collections import defaultdict
+from pathlib import Path
+import sys
+from typing import Dict, List, Optional
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import soundfile as sf
+import torch
+import torch.nn.functional as F
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from data.audio_frontend import AudioConfig, AudioFrontend
+from data.dataset import load_manifest
+from data.paths import find_project_root, resolve_project_path
+from models.blocks import select_device
+from models.checkpoint import load_checkpoint
+from models.flow_decoder import FlowDecoder, FlowDecoderConfig
+from models.speech_jepa import SpeechJEPA, SpeechJEPAConfig
+from models.vocoder import Vocos, VocosConfig, mel_to_wav_griffin_lim
+
+
+def decode_mel_to_wav(
+    mel_norm: torch.Tensor,
+    vocos: Optional[Vocos],
+    audio_cfg: AudioConfig,
+    mel_mean: float,
+    mel_std: float,
+) -> np.ndarray:
+    """Convert normalized Log-Mel [1, T_mel, 80] to clipped float32 audio waveform."""
+    if vocos is not None:
+        wav = vocos(mel_norm, is_normalized=True)
+    else:
+        mel_raw = mel_norm * mel_std + mel_mean
+        wav = mel_to_wav_griffin_lim(mel_raw, audio_cfg)
+    arr = wav.squeeze(0).detach().cpu().numpy()
+    return np.clip(arr, -1.0, 1.0).astype(np.float32)
+
+
+def save_mel_comparison_plot(
+    mel_gt: torch.Tensor,
+    mel_pure: torch.Tensor,
+    mel_prompt: torch.Tensor,
+    sample_id: str,
+    out_path: Path,
+) -> None:
+    """Save side-by-side Mel spectrogram comparison image."""
+    plt.rcParams["font.sans-serif"] = ["PingFang SC", "Hiragino Sans GB", "STHeiti", "Arial Unicode MS", "DejaVu Sans"]
+    plt.rcParams["axes.unicode_minus"] = False
+
+    gt = mel_gt.squeeze(0).cpu().numpy().T
+    pure = mel_pure.squeeze(0).cpu().numpy().T
+    prm = mel_prompt.squeeze(0).cpu().numpy().T
+    vmin, vmax = float(gt.min()), float(gt.max())
+
+    fig, axes = plt.subplots(3, 1, figsize=(12, 8), dpi=150)
+    titles = [
+        f"1. 真实原声 Log-Mel ({sample_id})",
+        "2. 纯 Z_jepa (无声学 Prompt) -> Flow Matching 重建 Mel",
+        "3. Z_jepa + 1.5s 声学参考 Prompt -> Flow Matching 重建 Mel",
+    ]
+    for ax, mat, title in zip(axes, [gt, pure, prm], titles):
+        ax.imshow(mat, aspect="auto", origin="lower", cmap="magma", vmin=vmin, vmax=vmax)
+        ax.set_title(title, loc="left", fontsize=10.5, fontweight="bold")
+        ax.set_ylabel("Mel")
+    axes[-1].set_xlabel("帧 (10ms / 帧)")
+    plt.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, bbox_inches="tight")
+    plt.close(fig)
+
+
+def pick_test_records(records: List[dict], langs: List[str]) -> List[dict]:
+    """Select one mid-length representative utterance per requested language."""
+    by_lang: Dict[str, List[dict]] = defaultdict(list)
+    for r in records:
+        if 3.0 <= float(r.get("duration", 0.0)) <= 8.5:
+            by_lang[r.get("language", "zh")].append(r)
+    chosen: List[dict] = []
+    for lg in langs:
+        pool = by_lang.get(lg) or [r for r in records if r.get("language") == lg]
+        if pool:
+            chosen.append(pool[0])
+    return chosen
+
+
+def main() -> None:
+    project_root = find_project_root(Path(__file__))
+    parser = argparse.ArgumentParser(description="Test Z_jepa -> Flow -> Vocos audio reconstruction.")
+    parser.add_argument("--stage1-ckpt", type=str, default="checkpoints/stage1/latest.safetensors")
+    parser.add_argument("--flow-ckpt", type=str, default="checkpoints/stage3_flow/latest.safetensors")
+    parser.add_argument("--vocoder-ckpt", type=str, default="checkpoints/vocoder/latest.safetensors")
+    parser.add_argument("--langs", type=str, default="zh,en,ja,yue")
+    parser.add_argument("--steps", type=int, default=16)
+    parser.add_argument("--cfg-scale", type=float, default=1.8)
+    parser.add_argument("--out-dir", type=str, default="outputs/reconstruct")
+    args = parser.parse_args()
+
+    device = select_device()
+    s1_state, s1_meta = load_checkpoint(resolve_project_path(args.stage1_ckpt, project_root, True), device="cpu")
+    fl_state, fl_meta = load_checkpoint(resolve_project_path(args.flow_ckpt, project_root, True), device="cpu")
+
+    cfg = fl_meta["config"]
+    acfg = AudioConfig(**cfg["audio"])
+    mel_stats = fl_meta["mel_stats"]
+    mel_mean = float(mel_stats["mel_mean"])
+    mel_std = float(mel_stats["mel_std"])
+
+    # Load frozen Stage 1 Speech-JEPA
+    s1_model_cfg = SpeechJEPAConfig(n_mels=acfg.n_mels, patch_size=acfg.patch_size, **s1_meta["config"]["model"])
+    jepa = SpeechJEPA(s1_model_cfg).to(device)
+    jepa.load_state_dict(s1_state)
+    jepa.eval()
+
+    # Load Stage 3 FlowDecoder
+    flow_cfg = FlowDecoderConfig(**fl_meta["flow_config"])
+    flow = FlowDecoder(flow_cfg).to(device)
+    flow.load_state_dict(fl_state)
+    flow.eval()
+
+    # Load Vocos if trained, else fallback to Griffin-Lim
+    voc_path = resolve_project_path(args.vocoder_ckpt, project_root, True)
+    vocos: Optional[Vocos] = None
+    if voc_path.is_file():
+        v_state, v_meta = load_checkpoint(voc_path, device="cpu")
+        vcfg_dict = v_meta["config"]["vocoder"]
+        voc_cfg = VocosConfig(
+            n_mels=acfg.n_mels,
+            n_fft=acfg.n_fft,
+            win_length=acfg.win_length,
+            hop_length=acfg.hop_length,
+            dim=int(vcfg_dict["dim"]),
+            intermediate_dim=int(vcfg_dict["intermediate_dim"]),
+            num_layers=int(vcfg_dict["num_layers"]),
+            kernel_size=int(vcfg_dict["kernel_size"]),
+        )
+        vocos = Vocos(voc_cfg, mel_mean=mel_mean, mel_std=mel_std).to(device)
+        vocos.load_state_dict(v_state)
+        vocos.eval()
+        print(f"Loaded Vocos from {voc_path}")
+    else:
+        print("Vocos checkpoint not found; falling back to Griffin-Lim baseline.")
+
+    manifest_path = resolve_project_path(cfg["data"]["manifest_path"], project_root)
+    data_root = resolve_project_path(cfg["data"]["data_root"], project_root)
+    records = load_manifest(manifest_path)
+    selected = pick_test_records(records, [s.strip() for s in args.langs.split(",") if s.strip()])
+
+    frontend = AudioFrontend(acfg, mel_mean=mel_mean, mel_std=mel_std)
+    out_dir = resolve_project_path(args.out_dir, project_root)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    for rec in selected:
+        sid = rec["id"]
+        wav_gt, mel_gt = frontend.extract_from_file(data_root / rec["audio"], apply_norm=True)
+        mel_gt = mel_gt.unsqueeze(0).to(device)  # [1, T_mel, 80]
+        t_mel = mel_gt.size(1)
+        n_tok = t_mel // acfg.patch_size
+        pad_mask = torch.ones((1, n_tok), dtype=torch.bool, device=device)
+        mel_valid_mask = torch.ones((1, t_mel), dtype=torch.bool, device=device)
+
+        with torch.no_grad():
+            z_jepa = jepa.extract_target_latents(mel_gt, pad_mask=pad_mask)
+            # 1. Pure Z_jepa reconstruction (no Mel prompt)
+            mel_pure = flow.sample(
+                z_jepa=z_jepa,
+                mel_valid_mask=mel_valid_mask,
+                steps=args.steps,
+                cfg_scale=args.cfg_scale,
+                seed=42,
+            )
+            # 2. Z_jepa + first 1.5s prefix Mel prompt
+            prompt_frames = min(150, max(40, t_mel // 4))
+            pmask = torch.zeros((1, t_mel), dtype=torch.bool, device=device)
+            pmask[:, :prompt_frames] = True
+            mel_prompted = flow.sample(
+                z_jepa=z_jepa,
+                mel_valid_mask=mel_valid_mask,
+                x_prompt=mel_gt,
+                prompt_mask=pmask,
+                steps=args.steps,
+                cfg_scale=args.cfg_scale,
+                seed=42,
+            )
+
+        l1_pure = float(F.l1_loss(mel_pure, mel_gt).item())
+        l1_prm = float(F.l1_loss(mel_prompted[:, prompt_frames:], mel_gt[:, prompt_frames:]).item())
+
+        sf.write(str(out_dir / f"{sid}_0_orig.wav"), wav_gt.squeeze(0).numpy(), acfg.sample_rate)
+        sf.write(str(out_dir / f"{sid}_1_vocos_gt.wav"), decode_mel_to_wav(mel_gt, vocos, acfg, mel_mean, mel_std), acfg.sample_rate)
+        sf.write(str(out_dir / f"{sid}_2_z_jepa_only.wav"), decode_mel_to_wav(mel_pure, vocos, acfg, mel_mean, mel_std), acfg.sample_rate)
+        sf.write(str(out_dir / f"{sid}_3_z_jepa_prompted.wav"), decode_mel_to_wav(mel_prompted, vocos, acfg, mel_mean, mel_std), acfg.sample_rate)
+        save_mel_comparison_plot(mel_gt, mel_pure, mel_prompted, sid, out_dir / f"mel_compare_{sid}.png")
+
+        print(f"[{sid} | {rec['language']}] Mel L1 (pure Z_jepa): {l1_pure:.4f} | Mel L1 (prompted tail): {l1_prm:.4f}")
+
+    print(f"All reconstructed audio & Mel comparison plots saved to: {out_dir}")
+
+
+if __name__ == "__main__":
+    main()

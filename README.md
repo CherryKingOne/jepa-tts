@@ -40,7 +40,7 @@ jepa-tts/
 │   ├── stage1_jepa.yaml             # 阶段1：Speech-JEPA 超参（切片步长、遮挡比例、EMA等）
 │   ├── stage2_v1_phoneme.yaml       # 阶段2【方案1】：纯从0训音素编码器
 │   ├── stage2_v2_phoneme_qwen.yaml  # 阶段2【方案2】：音素 + Qwen语境特征（A/B对比）
-│   └── stage3_flow.yaml             # 阶段3：Flow Matching 声学解码器配置
+│   └── stage3_flow.yaml             # 阶段3：Vocos 声码器 & Flow Matching 声学解码器配置
 │
 ├── data/                            # 只干一件事：把硬盘/HF上的 wav/txt 变成干净的 PyTorch Tensor
 │   ├── paths.py                     # 动态向上定位项目根目录 (pyproject.toml)，确保任意目录运行都准确落盘
@@ -52,7 +52,8 @@ jepa-tts/
 │   └── dataset.py                   # PyTorch Dataset：按阶段把数据打包成 batch
 │
 ├── models/                          # 纯 nn.Module 定义，按流水线直白拆分
-│   ├── blocks.py                    # 通用积木：RoPE旋转位置编码、Transformer层、CrossAttention、AdaLN
+│   ├── blocks.py                    # 通用积木：设备检测、RoPE、Transformer层、SwiGLU、Attention
+│   ├── checkpoint.py                # 统一 .safetensors 权重与元数据安全存取工具
 │   ├── speech_jepa.py               # 阶段1核心：切块(PatchEmbed) + 学生编码器 + 老师编码器(EMA) + 预测器
 │   ├── losses.py                    # 阶段1 Loss：隐空间预测误差 + 防塌缩正则(SIGReg/VICReg)
 │   ├── text_encoders.py             # 【方案1 & 2对比点】PhonemeEncoder 与 PhonemeQwenEncoder（输出形状一致）
@@ -61,8 +62,9 @@ jepa-tts/
 │   └── vocoder.py                   # 波形还原：轻量化 Vocos（频域ISTFT直出波形）或加载预训练权重
 │
 ├── train_stage1_jepa.py             # 阶段1训练脚本（单文件直白循环，从头看到尾）
+├── train_vocoder.py                 # 从0训练 Vocos 频域声码器（STFT+Mel+MRD判别器）
 ├── train_stage2_text2jepa.py        # 阶段2训练脚本（传入 v1 或 v2 的 yaml 即可一键跑对比实验）
-├── train_stage3_flow.py             # 阶段3训练脚本
+├── train_stage3_flow.py             # 阶段3训练脚本（条件流匹配声学解码器）
 │
 ├── eval/                            # 每个阶段做完立刻“能测、能听”，绝不盲训
 │   ├── visualize_masking.py         # 画出：波形 -> Mel频谱 -> 1D时间切块 -> 连续遮挡对比图
@@ -97,10 +99,10 @@ jepa-tts/
 
 ## 四、环境管理与 GPU 服务器快速运行指南
 
-本项目统一使用 `uv` 管理虚拟环境与依赖锁（见 [pyproject.toml](pyproject.toml) 与 [uv.lock](uv.lock)，支持 Python `3.10 ~ 3.14`）：
+本项目统一使用 `uv` 管理虚拟环境与依赖锁（见 [pyproject.toml](pyproject.toml) 与 [uv.lock](uv.lock)，支持 Python `3.10 ~ 3.14`；已为 Linux 平台配置 CUDA 12.8 `cu128` PyTorch 源，所有模型权重统一保存为安全的 `.safetensors` 格式）：
 
 ```bash
-# 1. 克隆仓库并同步依赖（Linux CUDA 服务器会自动安装支持 GPU 的 PyTorch）
+# 1. 克隆仓库并同步依赖（Linux 服务器自动拉取 CUDA 12.8 版 PyTorch，macOS 保持原生源）
 git clone https://github.com/CherryKingOne/jepa-tts.git
 cd jepa-tts
 uv sync --python 3.12
@@ -114,7 +116,12 @@ uv run python train_stage1_jepa.py --config configs/stage1_jepa.yaml --batch-siz
 # 4. 验收 Stage 1 特征（检查是否塌缩 + 语言/说话人线性探针 + PCA 可视化）
 uv run python eval/probe_jepa.py
 
-# 5. 代码规范检查（禁止函数与类使用 _ 开头）
+# 5. 训练 Vocos 声码器与 Stage 3 Flow Matching 解码器（里程碑 2 重建听感验收）
+uv run python train_vocoder.py --config configs/stage3_flow.yaml --steps 3000 --num-workers 4
+uv run python train_stage3_flow.py --config configs/stage3_flow.yaml --batch-size 32 --num-workers 4 --amp
+uv run python eval/test_reconstruct.py
+
+# 6. 代码规范检查（禁止函数与类使用 _ 开头）
 uv run python .agents/skills/no-leading-underscore-names/scripts/check_leading_underscore.py
 ```
 

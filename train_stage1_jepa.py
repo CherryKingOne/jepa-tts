@@ -25,17 +25,10 @@ from data.audio_frontend import AudioConfig
 from data.dataset import LanguageTemperatureSampler, Stage1AudioDataset, collate_stage1
 from data.masking import MaskConfig
 from data.paths import find_project_root, resolve_project_path
+from models.blocks import select_device
+from models.checkpoint import save_checkpoint
 from models.losses import JEPALossConfig, compute_jepa_loss
 from models.speech_jepa import SpeechJEPA, SpeechJEPAConfig
-
-
-def select_device() -> torch.device:
-    """Pick CUDA, Apple MPS, or CPU automatically."""
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
 
 
 def set_seed(seed: int) -> None:
@@ -253,23 +246,22 @@ def main() -> None:
         if epoch_batches > 0:
             print(f"--- Epoch {epoch:02d} avg loss: {epoch_loss / epoch_batches:.4f} ---")
 
-        state = {
+        meta = {
             "epoch": epoch,
             "global_step": global_step,
             "config": cfg,
             "mel_stats": mel_stats,
-            "model_state": model.state_dict(),
         }
-        torch.save(state, ckpt_dir / "latest.pt")
+        latest_path = save_checkpoint(ckpt_dir / "latest.safetensors", model.state_dict(), meta)
         if epoch % int(tcfg["save_every_epochs"]) == 0 or epoch == epochs:
-            torch.save(state, ckpt_dir / f"epoch_{epoch:02d}.pt")
+            save_checkpoint(ckpt_dir / f"epoch_{epoch:02d}.safetensors", model.state_dict(), meta)
 
         if args.max_steps is not None and global_step >= args.max_steps:
             break
 
     save_training_curves(history, out_dir / "stage1_training_curve.png")
     (out_dir / "stage1_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
-    print(f"Saved checkpoint to {ckpt_dir / 'latest.pt'} and curve to {out_dir / 'stage1_training_curve.png'}")
+    print(f"Saved checkpoint to {latest_path} and curve to {out_dir / 'stage1_training_curve.png'}")
 
 
 if __name__ == "__main__":

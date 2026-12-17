@@ -1,10 +1,24 @@
-"""Reusable Transformer building blocks: RMSNorm, RoPE with arbitrary pos_ids, SwiGLU, Attention."""
+"""Reusable Transformer building blocks: device selection, RMSNorm, RoPE, SwiGLU, Attention."""
 
 from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+def select_device() -> torch.device:
+    """Select CUDA, Apple MPS, or CPU with a clear warning if CUDA driver mismatches."""
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.version.cuda is not None:
+        print(
+            f"[Warning] PyTorch was built for CUDA {torch.version.cuda}, "
+            "but CUDA initialization failed (driver may be older). Falling back to next device."
+        )
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
 
 
 class RMSNorm(nn.Module):

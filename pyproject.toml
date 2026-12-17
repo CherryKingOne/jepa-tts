@@ -6,6 +6,7 @@ requires-python = ">=3.10,<3.15"
 dependencies = [
     "torch>=2.4",
     "torchaudio>=2.4",
+    "safetensors>=0.4",
     "numpy>=1.26",
     "scipy>=1.12",
     "soundfile>=0.12",
@@ -19,3 +20,12 @@ dependencies = [
     "aiohttp>=3.10",
     "modelscope>=1.40",
 ]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu128", marker = "sys_platform == 'linux'" }]
+torchaudio = [{ index = "pytorch-cu128", marker = "sys_platform == 'linux'" }]

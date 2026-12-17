@@ -1,0 +1,73 @@
+# Stage 3: Vocos 频域声码器 & Conditional Flow Matching 声学解码器配置
+
+audio:
+  sample_rate: 24000
+  n_fft: 1024
+  win_length: 1024
+  hop_length: 240             # 10ms / 帧 (100 Hz)
+  n_mels: 80
+  f_min: 0.0
+  f_max: 12000.0
+  patch_size: 4               # 与 Stage 1 对齐: 40ms / JEPA Token (25 Hz)
+  min_duration_sec: 1.2
+  max_duration_sec: 15.0
+
+vocoder:
+  dim: 512                    # 需 >= n_fft//2+1 (513) 附近以无瓶颈还原 513 维精细谐波
+  intermediate_dim: 1536
+  num_layers: 8
+  kernel_size: 7
+  # Vocos 从 0 训练参数
+  crop_frames: 100            # 约 1.0 秒随机片段 (99 * 240 = 23,760 采样点)
+  batch_size: 16
+  total_steps: 1200
+  warmup_gan_steps: 300       # 前 300 步先纯重建热身，再开启对抗判别器锐化高频相位
+  lr: 3.0e-4
+  disc_lr_ratio: 0.2          # 判别器学习率降为 0.2x，防止瞬间压死生成器导致谐波变糊
+  min_lr: 1.0e-5
+  mel_loss_weight: 45.0
+  stft_loss_weight: 4.0
+  fm_loss_weight: 1.0
+  adv_loss_weight: 0.25
+  log_every: 50
+  eval_every: 400
+  num_workers: 0
+  seed: 42
+  checkpoint_dir: "checkpoints/vocoder"
+  output_dir: "outputs/vocoder_samples"
+
+flow:
+  dim: 256                    # Flow DiT 隐层宽度 (GPU 大数据可扩展至 384/512)
+  num_heads: 4
+  num_layers: 6               # 6 层局部卷积增强 DiT Block (GPU 可扩展至 10~12)
+  mlp_ratio: 4.0
+  dropout: 0.05
+  sigma_min: 1.0e-4
+  prompt_prob: 0.65           # 65% 概率给一段 1~2.5s 声学参考片段，35% 强制纯靠 Z_jepa 重建全句
+  min_prompt_ratio: 0.15
+  max_prompt_ratio: 0.35
+  cfg_drop_prob: 0.10         # 10% 丢弃 Z_jepa 条件，支持推理期 Classifier-Free Guidance
+  # Flow 训练参数 (默认适配本地低显存快速验证；NVIDIA GPU 服务器可传 --batch-size 32 --num-workers 4 --amp)
+  batch_size: 8
+  max_crop_sec: 6.0
+  epochs: 8
+  lr: 5.0e-4
+  min_lr: 1.0e-5
+  weight_decay: 0.01
+  warmup_steps: 150
+  grad_clip: 1.0
+  temperature_alpha: 0.6
+  num_workers: 0
+  log_every: 25
+  save_every_epochs: 3
+  infer_steps: 16             # ODE Midpoint 推理步数
+  cfg_scale: 1.8
+  seed: 42
+  stage1_ckpt: "checkpoints/stage1/latest.safetensors"
+  checkpoint_dir: "checkpoints/stage3_flow"
+  output_dir: "outputs"
+
+data:
+  manifest_path: "dataset/manifest.jsonl"
+  data_root: "dataset"
+  mel_stats_path: "dataset/mel_stats.json"
