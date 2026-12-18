@@ -213,16 +213,24 @@ def stream_download_file(url: str, dest: Path, desc: str) -> Path:
     return dest
 
 
-def collect_emilia(lang: str, target_count: int, out_root: Path) -> List[Dict[str, Any]]:
+def collect_emilia(
+    lang: str,
+    target_count: int,
+    out_root: Path,
+    start_shard: int = 0,
+    max_shards: int = 250,
+    id_offset: int = 0,
+    shard_state: Optional[Dict[str, int]] = None,
+) -> List[Dict[str, Any]]:
     """Stream Emilia-Dataset tar shards directly over HTTP (no full-tar saved to disk)."""
     if target_count <= 0:
         return []
     lang_upper = lang.upper()
     records: List[Dict[str, Any]] = []
-    shard_idx = 0
+    shard_idx = start_shard
     pbar = tqdm(total=target_count, desc=f"Emilia [{lang}]", unit="clip")
 
-    while len(records) < target_count and shard_idx < 5:
+    while len(records) < target_count and shard_idx < start_shard + max_shards:
         shard_name = f"{lang_upper}-B{shard_idx:06d}.tar"
         url = f"https://modelscope.cn/datasets/modelscope/Emilia-Dataset/resolve/master/Emilia/{lang_upper}/{shard_name}"
         r = requests.get(url, stream=True, timeout=30)
@@ -246,7 +254,8 @@ def collect_emilia(lang: str, target_count: int, out_root: Path) -> List[Dict[st
                         if meta is None or fobj is None:
                             continue
                         raw_bytes = fobj.read()
-                        idx_str = f"{lang}_{len(records):05d}"
+                        clip_num = id_offset + len(records)
+                        idx_str = f"{lang}_{clip_num:06d}" if clip_num >= 100000 else f"{lang}_{clip_num:05d}"
                         rec = process_and_save_clip(
                             raw_bytes=raw_bytes,
                             raw_text=meta.get("text", ""),
@@ -269,6 +278,8 @@ def collect_emilia(lang: str, target_count: int, out_root: Path) -> List[Dict[st
         shard_idx += 1
 
     pbar.close()
+    if shard_state is not None:
+        shard_state[lang] = shard_idx
     return records
 
 
@@ -381,6 +392,8 @@ def collect_minnan(target_count: int, out_root: Path) -> List[Dict[str, Any]]:
         finally:
             r.close()
     pbar.close()
+    if shard_state is not None:
+        shard_state[lang] = shard_idx
     return records
 
 
@@ -442,7 +455,7 @@ def collect_kespeech_dialects(target_count: int, out_root: Path) -> List[Dict[st
     dialect_counts: Dict[str, int] = {}
     pbar = tqdm(total=target_count, desc="KeSpeech [subdialects]", unit="clip")
 
-    for shard_idx in range(3):
+    for shard_idx in range(8):
         if len(records) >= target_count:
             break
         url = f"https://modelscope.cn/datasets/evalscope/KeSpeech/resolve/master/data/test-0000{shard_idx}-of-00008.parquet"
@@ -483,6 +496,8 @@ def collect_kespeech_dialects(target_count: int, out_root: Path) -> List[Dict[st
                 if len(records) >= target_count:
                     break
     pbar.close()
+    if shard_state is not None:
+        shard_state[lang] = shard_idx
     return records
 
 
@@ -593,11 +608,12 @@ def main() -> None:
     counts = allocate_counts(args.mode, args.total)
     print(f"Target allocation (mode={args.mode}, total={args.total}): {counts}")
 
+    shard_cursor: Dict[str, int] = {}
     all_records: List[Dict[str, Any]] = []
-    if counts.get("zh", 0) > 0:
-        all_records.extend(collect_emilia("zh", counts["zh"], out_root))
-    if counts.get("en", 0) > 0:
-        all_records.extend(collect_emilia("en", counts["en"], out_root))
+    zh_records = collect_emilia("zh", counts.get("zh", 0), out_root, shard_state=shard_cursor)
+    en_records = collect_emilia("en", counts.get("en", 0), out_root, shard_state=shard_cursor)
+    all_records.extend(zh_records)
+    all_records.extend(en_records)
     if counts.get("ja", 0) > 0:
         all_records.extend(collect_emilia("ja", counts["ja"], out_root))
     if counts.get("ko", 0) > 0:
@@ -610,6 +626,23 @@ def main() -> None:
         all_records.extend(collect_wu(counts["wuu"], out_root, tmp_dir))
     if counts.get("ke_dialect", 0) > 0:
         all_records.extend(collect_kespeech_dialects(counts["ke_dialect"], out_root))
+
+    # Top up remaining quota from later Emilia shards if finite dialect corpora exhausted early
+    shortfall = max(0, args.total - len(all_records))
+    if shortfall > 0:
+        zh_next = shard_cursor.get("zh", 20)
+        en_next = shard_cursor.get("en", 20)
+        print(
+            f"Dialect corpora yielded {len(all_records)}/{args.total}; "
+            f"topping up {shortfall} clips from Emilia (zh_shard>={zh_next}, en_shard>={en_next})..."
+        )
+        if args.mode == "A":
+            all_records.extend(collect_emilia("zh", shortfall, out_root, start_shard=zh_next, id_offset=len(zh_records)))
+        else:
+            zh_add = int(round(shortfall * 0.6))
+            en_add = shortfall - zh_add
+            all_records.extend(collect_emilia("zh", zh_add, out_root, start_shard=zh_next, id_offset=len(zh_records)))
+            all_records.extend(collect_emilia("en", en_add, out_root, start_shard=en_next, id_offset=len(en_records)))
 
     shutil.rmtree(tmp_dir, ignore_errors=True)
 

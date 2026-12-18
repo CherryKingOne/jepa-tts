@@ -74,6 +74,7 @@ def save_mel_comparison_plot(
     mel_prompt: torch.Tensor,
     sample_id: str,
     out_path: Path,
+    flow_label: str = "OT-CFM Flow",
 ) -> None:
     """Save 4-panel side-by-side Mel spectrogram comparison image."""
     plt.rcParams["font.sans-serif"] = ["PingFang SC", "Hiragino Sans GB", "STHeiti", "Arial Unicode MS", "DejaVu Sans"]
@@ -89,8 +90,8 @@ def save_mel_comparison_plot(
     titles = [
         f"1. 真实原声 Log-Mel ({sample_id})",
         "2a. MelPriorNet 粗轮廓预测 (无 Flow 精修)",
-        "2. 纯 Z_jepa (无声学 Prompt) -> x1-Residual Flow 重建 Mel",
-        "3. Z_jepa + 1.5s 声学参考 Prompt -> x1-Residual Flow 重建 Mel",
+        f"2. 纯 Z_jepa (无声学 Prompt) -> {flow_label} 重建 Mel",
+        f"3. Z_jepa + 1.5s 声学参考 Prompt -> {flow_label} 重建 Mel",
     ]
     for ax, mat, title in zip(axes, [gt, prior, pure, prm], titles):
         ax.imshow(mat, aspect="auto", origin="lower", cmap="magma", vmin=vmin, vmax=vmax)
@@ -130,8 +131,9 @@ def main() -> None:
     parser.add_argument("--langs", type=str, default="zh,en,ja,yue")
     parser.add_argument("--sample-ids", type=str, default=None, help="Optional comma-separated exact clip IDs.")
     parser.add_argument("--steps", type=int, default=16)
-    parser.add_argument("--cfg-scale", type=float, default=1.0)
-    parser.add_argument("--infer-sigma", type=float, default=None, help="Override inference noise std (e.g. 0.0, 0.08, 0.15).")
+    parser.add_argument("--solver", type=str, default=None, help="ODE solver ('midpoint' or 'euler'; defaults to ckpt config).")
+    parser.add_argument("--cfg-scale", type=float, default=None, help="CFG guidance scale (defaults to ckpt config, e.g. 1.3 for V4).")
+    parser.add_argument("--infer-sigma", type=float, default=None, help="Override inference noise std (e.g. 0.0, 0.35, 0.50).")
     parser.add_argument("--sway-s", type=float, default=None, help="Optional F5-TTS Sway Sampling s (e.g. -1.0 or 0.8).")
     parser.add_argument("--crossfade-ms", type=float, default=40.0, help="Prompt boundary linear cross-fade in ms.")
     parser.add_argument("--out-dir", type=str, default="outputs/reconstruct")
@@ -146,6 +148,12 @@ def main() -> None:
             resolve_project_path("checkpoints/stage3_flow/latest.safetensors", project_root),
             requested_version=args.version,
         )
+        if flow_ckpt_path.name.endswith("latest.safetensors"):
+            ema_candidate = flow_ckpt_path.with_name(
+                flow_ckpt_path.name.replace("latest.safetensors", "best_ema.safetensors")
+            )
+            if ema_candidate.is_file():
+                flow_ckpt_path = ema_candidate
     fl_state, fl_meta = load_checkpoint(flow_ckpt_path, device="cpu")
     version_tag = (
         normalize_version_tag(args.version)
@@ -184,6 +192,21 @@ def main() -> None:
     flow = FlowDecoder(flow_cfg).to(device)
     flow.load_state_dict(fl_state)
     flow.eval()
+
+    is_v4_flow = "solver" in fl_meta.get("flow_config", {})
+    eff_cfg_scale = (
+        args.cfg_scale
+        if args.cfg_scale is not None
+        else float(cfg.get("flow", {}).get("cfg_scale", 1.3 if is_v4_flow else 1.0))
+    )
+    eff_solver = args.solver if args.solver is not None else flow_cfg.solver
+    eff_sway_s = args.sway_s if args.sway_s is not None else flow_cfg.sway_s
+    eff_infer_sigma = args.infer_sigma if args.infer_sigma is not None else flow_cfg.infer_sigma
+    print(
+        f"[Flow Config] ckpt={flow_ckpt_path} | solver={eff_solver} | steps={args.steps} | "
+        f"cfg={eff_cfg_scale:.2f} | prior_sigma={flow_cfg.prior_sigma:.3f} | "
+        f"infer_sigma={eff_infer_sigma:.3f} | sway_s={eff_sway_s}"
+    )
 
     # Load Vocos (auto-fetch ModelScope 24kHz pretrained safetensors if missing, else fallback)
     voc_path = resolve_project_path(args.vocoder_ckpt, project_root, True)
@@ -225,10 +248,11 @@ def main() -> None:
                 z_jepa=z_jepa,
                 mel_valid_mask=mel_valid_mask,
                 steps=args.steps,
-                cfg_scale=args.cfg_scale,
+                cfg_scale=eff_cfg_scale,
                 seed=42,
                 infer_sigma=args.infer_sigma,
                 sway_s=args.sway_s,
+                solver=eff_solver,
                 return_prior=True,
             )
             # 2. Z_jepa + first ~1.5s prefix Mel prompt
@@ -241,10 +265,11 @@ def main() -> None:
                 x_prompt=mel_gt,
                 prompt_mask=pmask,
                 steps=args.steps,
-                cfg_scale=args.cfg_scale,
+                cfg_scale=eff_cfg_scale,
                 seed=42,
                 infer_sigma=args.infer_sigma,
                 sway_s=args.sway_s,
+                solver=eff_solver,
                 crossfade_frames=crossfade_frames,
             )
 
@@ -270,6 +295,7 @@ def main() -> None:
             mel_prompted,
             sid,
             out_dir / apply_version_prefix(f"mel_compare_{sid}.png", version_tag),
+            flow_label="OT-CFM Flow" if is_v4_flow else "x1-Residual Flow",
         )
 
         rt_gt = compute_raw_wav_mel_l1(wav_gt, wav_voc_gt, frontend)

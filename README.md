@@ -40,7 +40,8 @@ jepa-tts/
 │   ├── stage1_jepa.yaml             # 阶段1：Speech-JEPA 超参（切片步长、遮挡比例、EMA等）
 │   ├── stage2_v1_phoneme.yaml       # 阶段2【方案1】：纯从0训音素编码器
 │   ├── stage2_v2_phoneme_qwen.yaml  # 阶段2【方案2】：音素 + Qwen语境特征（A/B对比）
-│   └── stage3_flow.yaml             # 阶段3：Vocos 声码器 & Flow Matching 声学解码器配置
+│   ├── stage3_flow.yaml             # 阶段3 (V4)：15w 大规模 GPU 默认配置 (OT-CFM v-pred + EMA 0.9995)
+│   └── stage3_flow_3k.yaml          # 阶段3 (V4)：3000 条小规模 / 本地验证配置 (32M + EMA 0.999)
 │
 ├── data/                            # 只干一件事：把硬盘/HF上的 wav/txt 变成干净的 PyTorch Tensor
 │   ├── paths.py                     # 动态向上定位项目根目录 (pyproject.toml)，确保任意目录运行都准确落盘
@@ -58,7 +59,7 @@ jepa-tts/
 │   ├── losses.py                    # 阶段1 Loss：隐空间预测误差 + VICReg + SADL (供需几何防塌缩)
 │   ├── text_encoders.py             # 【方案1 & 2对比点】PhonemeEncoder 与 PhonemeQwenEncoder（输出形状一致）
 │   ├── text2jepa.py                 # 阶段2核心：音素时长对齐(MAS/Duration) + 预测脑内JEPA特征
-│   ├── flow_decoder.py              # 阶段3核心：无棋盘伪影 PriorNet + Prompt Cross-Attention + x1残差Flow
+│   ├── flow_decoder.py              # 阶段3核心 (V4)：两阶段 MelPriorNet + Conv-DiT Inpainting + OT-CFM v-prediction + Sway/Midpoint ODE
 │   └── vocoder.py                   # 波形还原：Vocos（预训练24kHz转safetensors 或 MR-STFT+MPD 从0训练）
 │
 ├── train_stage1_jepa.py             # 阶段1训练脚本（单文件直白循环，从头看到尾）
@@ -108,17 +109,22 @@ cd jepa-tts
 uv sync --python 3.12
 
 # 2. 在任意目录下运行数据拉取脚本，均会自动动态定位项目根目录并存入 jepa-tts/dataset/
-uv run python data/prepare_manifest.py --mode B --total 3000
+#    本地快速验证可用 3000 条；GPU 服务器正式规模建议先拉取 15w 条（约 290 小时）
+uv run python data/prepare_manifest.py --mode B --total 150000
 
-# 3. 运行 Stage 1 训练（默认 --version auto 自动递增 v1_/v2_/v3_ 前缀防覆盖；也可手动传 --version v3）
+# 3. 运行 Stage 1 训练（默认 --version auto 自动递增 v1_/v2_/v3_ 前缀防覆盖；15w 配置 dim=512, 8层）
 uv run python train_stage1_jepa.py --config configs/stage1_jepa.yaml --batch-size 64 --num-workers 4 --amp
 
 # 4. 验收 Stage 1 特征（自动读取最新 vN 权重并生成 outputs/vN_stage1_probe_report.png）
 uv run python eval/probe_jepa.py
 
-# 5. Stage 3 Prior-Guided Flow 解码器训练 & 里程碑 2 重建验收（自动写到 outputs/vN_reconstruct/vN_*.wav）
+# 5. Stage 3 V4 两阶段 PriorNet + OT-CFM Flow 解码器训练 & 里程碑 2 重建验收
+#    15w 正式服务器训练（会自动先暖机并冻结 PriorNet，自动标定 prior_sigma/infer_sigma，再训 OT-CFM + EMA）：
 uv run python train_stage3_flow.py --config configs/stage3_flow.yaml --batch-size 32 --num-workers 4 --amp
-uv run python eval/test_reconstruct.py
+#    若仍用 3000 条小数据集测试，改用 stage3_flow_3k.yaml 防过拟合：
+# uv run python train_stage3_flow.py --config configs/stage3_flow_3k.yaml --batch-size 16 --num-workers 4 --amp
+#    评测自动优先加载 {tag}_best_ema.safetensors（Sway s=-1.0, Midpoint 16步, CFG 1.3, 40ms平滑）写到 outputs/vN_reconstruct/
+uv run python eval/test_reconstruct.py --sample-ids zh_00001,en_00018,ja_00000,yue_00000
 # 可选：若想从 0 训练 Vocos（含 Multi-Period + Multi-Res STFT 判别器）：
 # uv run python train_vocoder.py --config configs/stage3_flow.yaml --steps 5000 --num-workers 4
 

@@ -24,11 +24,11 @@ masking:
   min_context_tokens: 8       # 至少保留的可见上下文 Token 数
 
 model:
-  dim: 256                    # 隐空间维度 (千小时级扩展可升至 512)
-  num_heads: 4                # 注意力头数 (head_dim = 64)
-  encoder_layers: 6           # 学生/老师编码器层数 (扩展可升至 12)
-  predictor_dim: 192          # 轻量预测器宽度
-  predictor_heads: 4
+  dim: 512                    # 15w 条(~290h)GPU主力配置 (本地小测可按需传配置或沿用已训好的 v3_stage1)
+  num_heads: 8                # 注意力头数 (head_dim = 64)
+  encoder_layers: 8           # 学生/老师编码器层数
+  predictor_dim: 384          # 预测器宽度
+  predictor_heads: 6
   predictor_layers: 4
   mlp_ratio: 4.0
   dropout: 0.05

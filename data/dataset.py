@@ -34,8 +34,9 @@ class Stage1AudioDataset(Dataset):
         mel_mean: float = 0.0,
         mel_std: float = 1.0,
         max_duration_sec: Optional[float] = None,
+        records: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
-        self.records = load_manifest(manifest_path)
+        self.records = list(records) if records is not None else load_manifest(manifest_path)
         self.data_root = Path(data_root)
         self.audio_cfg = audio_cfg
         self.frontend = AudioFrontend(audio_cfg, mel_mean=mel_mean, mel_std=mel_std)

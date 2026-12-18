@@ -171,18 +171,18 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    subgraph Train["训练期：无棋盘伪影 PriorNet + x1-残差 Flow 谐波精修"]
-        PRIOR["MelPriorNet (线性插值+7核平滑): Z_hat -> mu_mel (L1 + 谱锐度)"] --> X0["扰动起点 x0 = mu_mel.detach() + sigma*eps"]
-        X0 --> INT["线性插值 x_t = (1-t)x0 + t*x1"]
-        X1["真实高清梅尔频谱 x1"] --> INT
-        INT --> NET["Flow 解码器 (Conv-DiT + Prompt Cross-Attn)"]
-        COND["条件: x_t-mu_mel + Z_hat上采样 + 音色Prompt均值方差 + 时间步t"] --> NET
-        NET --> VLOSS["直接预测干净 x1_hat = mu_mel + delta (MSE + L1 + 频谱锐度)"]
+    subgraph Train["V4 两阶段训练：先暖机冻结 PriorNet -> OT-CFM v-prediction + EMA"]
+        PRIOR["阶段1: MelPriorNet (线性插值+Conv1d, dropout=0.1) 纯L1暖机 + val早停冻结"] --> X0["自动标定起点: x0 = mu_mel + prior_sigma*eps"]
+        X0 --> INT["Inpainting OT插值: Prompt区保留原帧, 目标区 x_t=(1-t)x0+tx1"]
+        X1["真实梅尔频谱 x1"] --> INT
+        INT --> NET["Flow 解码器 (Conv1d(k=5)+DiT, Prompt Cross-Attn, 仅丢弃Z/Prompt的CFG)"]
+        COND["Sway采样时间步 t (s=-1.0) + 完整 mu_mel 先验 + valid_mask防padding泄露"] --> NET
+        NET --> VLOSS["目标速度场 v_theta ≈ x1 - x0 (仅未Prompt有效区 0.5*L1 + 0.5*MSE) + 动态EMA"]
     end
 
-    subgraph Infer["推理期：从先验轮廓出发，16步递进精雕谐波与音色"]
-        N0["x0 = mu_mel (+ 可选微小噪声)"] --> ODE["16步渐进精修向 x1_hat 靠近"]
-        NET -.->|"每步补强高低频谐波"| ODE
+    subgraph Infer["推理期：低温起点(0.75*prior_sigma) + 16步 Sway-Midpoint ODE + 40ms边界平滑"]
+        N0["x0 = mu_mel + infer_sigma*eps (Prompt帧强置为真实Mel)"] --> ODE["16步 Sway Midpoint / Euler ODE (+ CFG 1.3 + Cross-fade)"]
+        NET -.->|"多步积分沿直线流场去噪重构"| ODE
         ODE --> MEL["高清 Log-Mel 频谱 (T_mel x 100)"]
         MEL --> VOC["Vocos 声码器 (ISTFT)"]
         VOC --> WAV["细腻人声 .wav"]
@@ -207,8 +207,8 @@ flowchart LR
 | **Mel 频谱** | `n_fft=1024`, `hop_length=256` (`~10.7ms`), `n_mels=100` | 严格对齐 24kHz Vocos 标准，帧率 `93.75 Hz` |
 | **JEPA 切片粒度** | `patch_size=2` (`~21.3ms`/Token, `46.9 Hz`) | 兼顾清辅音瞬态/基频变化与序列压缩 |
 | **JEPA 遮挡策略** | 块长 `10~28` Token (`~0.21s~0.60s`)，总遮挡率 `~50%` | 70% 中间多块挖空 + 30% 末尾续写 |
-| **隐空间维度 `D`** | `256 ~ 512` | 配合 VICReg + SADL 防止维度与秩塌缩 |
-| **Flow 推理步数** | 训练连续 `t ~ U(0, 1)`，推理 `16` 步 Euler / Midpoint ODE | 速度与高清细节的黄金平衡点 |
+| **隐空间维度 `D`** | `512`（`15w` 大规模）/ `384`（`3k` 小规模） | 配合 VICReg + SADL 防止维度与秩塌缩 |
+| **Flow 目标与时间采样** | 标准 **OT-CFM `v`-prediction** + **F5-TTS Sway Sampling (`s=-1.0`)**，推理 `16` 步 **Midpoint** / Euler ODE | 彻底消除 `x1`-prediction 在 $t \to 1$ 的步进放大漂移；PriorNet 暖机冻结并按 `2×res_std` 自动标定 `prior_sigma ∈ [0.35, 0.60]`（推理温度 `0.75 × prior_sigma`），配合动态预热 EMA（`0.9995`/`0.999`）稳住高频细节 |
 
 ---
 

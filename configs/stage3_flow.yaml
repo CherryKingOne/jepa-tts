@@ -38,34 +38,49 @@ vocoder:
   output_dir: "outputs/vocoder_samples"
 
 flow:
-  dim: 256                    # Flow DiT 隐层宽度 (GPU 大数据可扩展至 384/512)
-  num_heads: 4
-  num_layers: 6               # 6 层局部卷积增强 DiT Block (GPU 可扩展至 10~12)
+  # V4 (阶段 B): 15w 条(~290h) GPU 主力配置 -> OT-CFM v-prediction + 两阶段 PriorNet 暖机冻结 + EMA
+  dim: 512                    # Flow DiT 主干宽度 (30k~150k+ 数据规模档)
+  num_heads: 8
+  num_layers: 10              # 10 层局部 Depthwise Conv1d(k=5) + RoPE DiT
   mlp_ratio: 4.0
   dropout: 0.05
+  prior_dim: 512              # 扩容 PriorNet 独立宽度
+  prior_layers: 6             # 6 层平滑残差卷积块
+  prior_dropout: 0.1          # 防止 Phase 1 暖机阶段过拟合训练集导致残差虚小
   sigma_min: 1.0e-4
-  prompt_prob: 0.65           # 65% 概率给一段 1~2.5s 声学参考片段，35% 强制纯靠 Z_jepa 重建全句
+  prompt_prob: 0.75           # 75% 给 Prompt Inpainting，25% 强制无 Prompt 全句生成
   min_prompt_ratio: 0.15
   max_prompt_ratio: 0.35
-  cfg_drop_prob: 0.10         # 10% 丢弃 Z_jepa 条件，支持推理期 Classifier-Free Guidance
-  # Flow 训练参数 (默认适配本地低显存快速验证；NVIDIA GPU 服务器可传 --batch-size 32 --num-workers 4 --amp)
-  prior_sigma: 0.15           # 训练期温和扰动，防止过拟合 PriorNet 且不放大白噪毛刺
-  infer_sigma: 0.0            # 推理默认确定性精修（消除未消噪颗粒感；大步数GPU训练后可按需调至 0.1）
-  recon_loss_weight: 0.5      # 终点 x1_hat L1 约束
-  batch_size: 8
+  cfg_drop_prob: 0.12         # 仅置零 z_jepa 与 prompt，严格保留 mu_mel 起点信息
+  # Phase 1: PriorNet 暖机与自动标定 (早停后冻结 prior_net，自动设 prior_sigma = clamp(2*res_std, 0.35, 0.60))
+  prior_warmup_steps: 1800
+  prior_eval_every: 200
+  prior_patience: 2
+  prior_lr: 5.0e-4
+  prior_sigma: 0.50           # 初始默认值；Phase 1 结束后按验证集 2*res_std 自动标定覆写
+  infer_sigma: 0.50           # 与训练 prior_sigma 对齐；推理也可手动试 0.35 / 0.50
+  spectral_loss_weight: 0.0   # V4 关闭一阶频域差分 Loss，彻底消除邻带锯齿毛刺
+  sway_s: -1.0                # F5-TTS Sway Sampling 分布 (全 t ∈ [0, 1])
+  solver: "midpoint"          # 2 阶 Midpoint ODE (支持 midpoint / euler)
+  # Phase 2: v-prediction OT-CFM 主训参数 (15w 数据推荐 --batch-size 32~64 --num-workers 4 --amp)
+  batch_size: 32
   max_crop_sec: 6.0
-  epochs: 8
-  lr: 5.0e-4
+  epochs: 20                  # 上限兜底；主要由 max_steps 控制总步数
+  max_steps: 35000            # 15w 条主力训练步数 (20k~50k 区间)
+  lr: 3.0e-4
   min_lr: 1.0e-5
   weight_decay: 0.01
-  warmup_steps: 150
+  warmup_steps: 1000
   grad_clip: 1.0
+  ema_decay: 0.9995           # 阶段 B 高频去噪核心：EMA 权重追踪并持久化
+  eval_every_steps: 1000      # 定期用验证集测 v-loss 与 16步 Sway Mel L1，保存 best_ema
+  save_every_steps: 2000
   temperature_alpha: 0.6
   num_workers: 0
-  log_every: 25
-  save_every_epochs: 3
-  infer_steps: 16             # ODE 推理步数
-  cfg_scale: 1.0
+  log_every: 50
+  save_every_epochs: 2
+  infer_steps: 16             # Midpoint 16 步 (NFE=32) + Sway s=-1.0
+  cfg_scale: 1.3              # V4 修复无条件分支后可安全使用 1.2~1.5 温和引导
   seed: 42
   stage1_ckpt: "checkpoints/stage1/latest.safetensors"
   vocoder_ckpt: "checkpoints/vocoder/pretrained_24khz.safetensors"
