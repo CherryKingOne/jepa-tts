@@ -109,7 +109,7 @@ cd jepa-tts
 uv sync --python 3.12
 
 # 2. 在任意目录下运行数据拉取脚本，均会自动动态定位项目根目录并存入 jepa-tts/dataset/
-#    本地快速验证可用 3000 条；GPU 服务器正式规模建议先拉取 15w 条（约 290 小时）
+#    默认 --total 150000（约 30~35GB，支持断网按分片自动续传；传入 --overwrite 可重头再来；测试可用 --total 3000）
 uv run python data/prepare_manifest.py --mode B --total 150000
 
 # 3. 运行 Stage 1 训练（默认 --version auto 自动递增 v1_/v2_/v3_ 前缀防覆盖；15w 配置 dim=512, 8层）

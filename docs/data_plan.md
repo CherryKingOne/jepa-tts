@@ -43,7 +43,23 @@
 | **总计** | — | **100%** | **3,000 条** | **~4.3 小时** |
 
 > **⚠️ 对 3,000 条模式 B 的客观预期提醒：**
-> 3,000 条摊分到 8 个语种/方言后，每种方言只有 100~180 条（十几分钟），**不足以让模型真正学会独立方言口音或跨语种流利度**。它的核心价值是**验证多语言数据清洗、音素路由、温度重采样与训练流程全链路跑通**；确认跑通后再把同一脚本的条数上限放大到几十万条正式开训。
+> 3,000 条摊分到 8 个语种/方言后，每种方言只有 100~180 条（十几分钟），**不足以让模型真正学会独立方言口音或跨语种流利度**。它的核心价值是**验证多语言数据清洗、音素路由、温度重采样与训练流程全链路跑通**；确认跑通后再把同一脚本直接按默认 **150,000 条（15w）** 在 GPU 服务器开跑。
+
+### 2.3 本次 GPU 正式落地：150,000 条（15w）可下载配比与自动回补说明
+
+实际核查 ModelScope 公开直连库总行数后，部分开源方言库存在物理总数上限（例如 `WenetSpeech-Wu-Bench` `asr.parquet` 原始共 `4,851` 行、`CV-Cantonese` train+dev+test 共 `11,211` 行、`KeSpeech` 8 个 test 分片含约 `14,312` 非普通话行）。因此 `data/prepare_manifest.py` 已默认 `--total 150000`，并在方言达到开源上限后**自动从未读过的 `Emilia/ZH` (60%) 与 `Emilia/EN` (40%) 分片回补差额**，严格凑满 `150,000` 条（全量约 **30~35 GB** 24kHz WAV 磁盘空间）：
+
+| 语种 / 方言类别 | `language` 标签 | 脚本初始目标 (`150,000` 基线) | 开源数据源及已核实上限 | 预计清洗后实际规模与占比 |
+| :--- | :---: | :---: | :--- | :---: |
+| **中文普通话** | `zh` | 35.0% (`52,500`) | `Emilia/ZH`（920 分片）+ 缺口 60% 自动回补 | **~55,000 ~ 58,000（~37%–39%）** |
+| **英语** | `en` | 25.0% (`37,500`) | `Emilia/EN`（1,140 分片）+ 缺口 40% 自动回补 | **~39,000 ~ 41,000（~26%–27%）** |
+| **日语** | `ja` | 12.0% (`18,000`) | `Emilia/JA`（70 分片）→ `Emilia-YODAS/JA`（30 分片）自动续读 | **18,000（12.0%）** |
+| **韩语** | `ko` | 8.0% (`12,000`) | `Emilia/KO`（40 分片）→ `Emilia-YODAS/KO`（208 分片）自动续读 | **12,000（8.0%）** |
+| **粤语** | `yue` | 6.0% (`9,000`) | `CV-Cantonese-CHS` `train+dev+test`（11,211 原始行） | **~7,500 ~ 9,000（~5%–6%）** |
+| **官话 8 大方言** | `sc/db/zy/jh/jl/jiao/ly/bj` | 6.0% (`9,000`) | `evalscope/KeSpeech` 8 个 `test-*.parquet`（~14,312 方言原始行） | **~8,000 ~ 9,000（~5.3%–6%）** |
+| **闽南语** | `nan` | 4.0% (`6,000`) | `CV-Taiwanese-Minnan` `Corpus-20.0 ~ 10.0` 去重流式抽取 | **~3,000 ~ 5,500（~2%–3.7%）** |
+| **吴语** | `wuu` | 4.0% (`6,000`) | `WenetSpeech-Wu-Bench/asr.parquet`（4,851 原始行） | **~3,500 ~ 4,200（~2.3%–2.8%）** |
+| **合计** | — | 100% (`150,000`) | 支持 `.part` 原子下载、网络重试及每片 `manifest.part.jsonl` 断点续传 | **严格 150,000 条（预计 ~180–240 小时）** |
 
 ---
 
@@ -73,11 +89,11 @@
 
 | 目标语种 | Hugging Face 原仓库 | 本项目实际直连数据源（ModelScope 公开库） | 抽取与清洗特点 |
 | :--- | :--- | :--- | :--- |
-| **中 / 英 / 日 / 韩主力底座** | `amphion/Emilia-Dataset` | `modelscope/Emilia-Dataset` | HTTP 流式读取 `.tar` 分片，自带 `dnsmos`、`speaker`；脚本自动过滤跨语种误标（如韩语分片中的纯英文） |
-| **粤语** | `ASLP-lab/WenetSpeech-Yue` / CommonVoice | `modelscope/speech_asr_commonvoice_cantonese-CHS_trainsets` | 简体粤语标注与语音分片（251MB），适合首批快速抽取验证 |
-| **吴语** | `ASLP-lab/WenetSpeech-Wu` | `ASLP-lab/WenetSpeech-Wu-Bench` (`understanding/asr.parquet`) | 含上海/苏州等吴语标注测试集，清洗提取后自动清理临时缓存 |
-| **闽南语** | CommonVoice Taiwanese-Minnan | `pengzhendong/Common-Voice-Taiwanese-Minnan` | HTTP 流式读取 `.tar.gz`，自动剥离台罗拼音括号注释保留汉字并过滤踩票样本 |
-| **官话区多方言** | `TwinkStart/KeSpeech` | `evalscope/KeSpeech` (`test-*.parquet`) | HTTP Range 分组读取，自动跳过普通话并均衡抽取东北/西南/中原/江淮等方言 |
+| **中 / 英 / 日 / 韩主力底座** | `amphion/Emilia-Dataset` | `modelscope/Emilia-Dataset`（`Emilia/` + `Emilia-YODAS/`） | HTTP 流式读取 `.tar` 分片，自带 `dnsmos`、`speaker`；不足时自动从 `Emilia` 续接 `Emilia-YODAS`（保障 `ko`/`ja` 足量），每片提交断点并自动过滤跨语种误标 |
+| **粤语** | `ASLP-lab/WenetSpeech-Yue` / CommonVoice | `modelscope/speech_asr_commonvoice_cantonese-CHS_trainsets` | 依次拉取 `trainsets + devsets + testsets`（共 11,211 原始行），原子下载防半截压缩包污染，清洗完立即删临时压缩包 |
+| **吴语** | `ASLP-lab/WenetSpeech-Wu` | `ASLP-lab/WenetSpeech-Wu-Bench` (`understanding/asr.parquet`) | 共 4,851 原始行（吴语基准训练集），提取 24kHz WAV 后自动清理临时 parquet |
+| **闽南语** | CommonVoice Taiwanese-Minnan | `pengzhendong/Common-Voice-Taiwanese-Minnan` | 从新版 `Corpus-20.0.tar.gz` 起倒序流式读取至 `10.0` 并按音频名去重，剥离台罗拼音括号注释、过滤踩票样本 |
+| **官话区多方言** | `TwinkStart/KeSpeech` | `evalscope/KeSpeech` (`test-00000..00007.parquet`) | 逐片 `.part` 原子下载后本地顺序解析（防 HTTP Range 卡死），自动跳过普通话并均衡抽取 8 大方言后删片 |
 
 ---
 
