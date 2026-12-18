@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 import math
-from typing import Dict, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -32,6 +32,50 @@ class FlowDecoderConfig:
     min_prompt_ratio: float = 0.15
     max_prompt_ratio: float = 0.35
     cfg_drop_prob: float = 0.10
+
+
+def build_flow_time_grid(steps: int, sway_s: Optional[float] = None) -> List[float]:
+    """Build monotonic [0..1] time grid (uniform when sway_s is None, else F5-TTS Sway Sampling)."""
+    n = max(1, int(steps))
+    if sway_s is None:
+        return [float(i) / float(n) for i in range(n + 1)]
+    u = torch.linspace(0.0, 1.0, n + 1, dtype=torch.float64)
+    t = u + float(sway_s) * (torch.cos(0.5 * math.pi * u) - 1.0 + u)
+    t = torch.clamp(t, 0.0, 1.0)
+    t[0] = 0.0
+    t[-1] = 1.0
+    # Enforce strict monotonicity in case |sway_s| is large
+    vals = t.tolist()
+    for i in range(1, len(vals)):
+        vals[i] = max(vals[i], min(1.0, vals[i - 1] + 1e-4 if i < len(vals) - 1 else 1.0))
+    return [float(v) for v in vals]
+
+
+def build_prompt_blend_mask(prompt_mask: torch.Tensor, crossfade_frames: int) -> torch.Tensor:
+    """Create [B, T_mel, 1] soft blend weights ramping 1->0 at trailing edge of prompt spans."""
+    blend = prompt_mask.float()
+    if crossfade_frames <= 1 or not prompt_mask.any():
+        return blend.unsqueeze(-1)
+    bsz, t_mel = prompt_mask.shape
+    for b in range(bsz):
+        row = prompt_mask[b]
+        if not row.any():
+            continue
+        # Ramp down over the last crossfade_frames of each contiguous True segment
+        idx = 0
+        while idx < t_mel:
+            if not row[idx]:
+                idx += 1
+                continue
+            end = idx
+            while end < t_mel and row[end]:
+                end += 1
+            fade_len = min(crossfade_frames, end - idx)
+            if fade_len > 1 and end < t_mel:
+                ramp = torch.linspace(1.0, 0.0, fade_len + 2, device=blend.device, dtype=blend.dtype)[1:-1]
+                blend[b, end - fade_len : end] = ramp
+            idx = end
+    return blend.unsqueeze(-1)
 
 
 def spectral_detail_loss(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -355,6 +399,8 @@ class FlowDecoder(nn.Module):
         cfg_scale: float = 1.0,
         seed: Optional[int] = None,
         infer_sigma: Optional[float] = None,
+        sway_s: Optional[float] = None,
+        crossfade_frames: int = 0,
         return_prior: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Generate normalized Log-Mel [B, T_mel, n_mels] using PriorNet + progressive x1-CFM ODE."""
@@ -379,13 +425,19 @@ class FlowDecoder(nn.Module):
             x = mu_mel.clone()
         x = torch.where(prompt_mask.unsqueeze(-1), x_prompt, x)
 
-        dt = 1.0 / float(max(1, steps))
-        for step_idx in range(steps):
-            t_cur = float(step_idx) * dt
+        t_grid = build_flow_time_grid(steps, sway_s=sway_s)
+        x_gen_last = x
+        for step_idx in range(len(t_grid) - 1):
+            t_cur = t_grid[step_idx]
+            dt_cur = t_grid[step_idx + 1] - t_cur
             x1_pred = self.predict_cfg_x1(x, mu_mel, x_prompt, prompt_mask, z_jepa, t_cur, mel_valid_mask, cfg_scale)
-            step_weight = min(1.0, dt / max(1.0 - t_cur, 1e-5))
-            x = x + step_weight * (x1_pred - x)
-            x = torch.where(prompt_mask.unsqueeze(-1), x_prompt, x)
+            step_weight = min(1.0, dt_cur / max(1.0 - t_cur, 1e-5))
+            x_gen_last = x + step_weight * (x1_pred - x)
+            x = torch.where(prompt_mask.unsqueeze(-1), x_prompt, x_gen_last)
+
+        if crossfade_frames > 0 and prompt_mask.any():
+            blend = build_prompt_blend_mask(prompt_mask, crossfade_frames=crossfade_frames).to(x.dtype)
+            x = blend * x_prompt + (1.0 - blend) * x_gen_last
 
         if return_prior:
             return x, mu_mel

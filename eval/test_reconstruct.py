@@ -103,8 +103,11 @@ def save_mel_comparison_plot(
     plt.close(fig)
 
 
-def pick_test_records(records: List[dict], langs: List[str]) -> List[dict]:
-    """Select one mid-length representative utterance per requested language."""
+def pick_test_records(records: List[dict], langs: List[str], sample_ids: Optional[List[str]] = None) -> List[dict]:
+    """Select explicitly requested sample IDs or one mid-length clip per requested language."""
+    if sample_ids:
+        by_id = {r["id"]: r for r in records}
+        return [by_id[sid] for sid in sample_ids if sid in by_id]
     by_lang: Dict[str, List[dict]] = defaultdict(list)
     for r in records:
         if 3.0 <= float(r.get("duration", 0.0)) <= 8.5:
@@ -125,8 +128,12 @@ def main() -> None:
     parser.add_argument("--vocoder-ckpt", type=str, default="checkpoints/vocoder/pretrained_24khz.safetensors")
     parser.add_argument("--version", type=str, default="auto", help="Version prefix tag (e.g. v2, v3, auto).")
     parser.add_argument("--langs", type=str, default="zh,en,ja,yue")
+    parser.add_argument("--sample-ids", type=str, default=None, help="Optional comma-separated exact clip IDs.")
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--cfg-scale", type=float, default=1.0)
+    parser.add_argument("--infer-sigma", type=float, default=None, help="Override inference noise std (e.g. 0.0, 0.08, 0.15).")
+    parser.add_argument("--sway-s", type=float, default=None, help="Optional F5-TTS Sway Sampling s (e.g. -1.0 or 0.8).")
+    parser.add_argument("--crossfade-ms", type=float, default=40.0, help="Prompt boundary linear cross-fade in ms.")
     parser.add_argument("--out-dir", type=str, default="outputs/reconstruct")
     args = parser.parse_args()
 
@@ -192,7 +199,9 @@ def main() -> None:
     manifest_path = resolve_project_path(cfg["data"]["manifest_path"], project_root)
     data_root = resolve_project_path(cfg["data"]["data_root"], project_root)
     records = load_manifest(manifest_path)
-    selected = pick_test_records(records, [s.strip() for s in args.langs.split(",") if s.strip()])
+    sample_id_list = [s.strip() for s in args.sample_ids.split(",") if s.strip()] if args.sample_ids else None
+    selected = pick_test_records(records, [s.strip() for s in args.langs.split(",") if s.strip()], sample_ids=sample_id_list)
+    crossfade_frames = max(0, int(round((args.crossfade_ms / 1000.0) * acfg.sample_rate / acfg.hop_length)))
 
     frontend = AudioFrontend(acfg, mel_mean=mel_mean, mel_std=mel_std)
     out_dir = resolve_project_path(args.out_dir, project_root)
@@ -218,6 +227,8 @@ def main() -> None:
                 steps=args.steps,
                 cfg_scale=args.cfg_scale,
                 seed=42,
+                infer_sigma=args.infer_sigma,
+                sway_s=args.sway_s,
                 return_prior=True,
             )
             # 2. Z_jepa + first ~1.5s prefix Mel prompt
@@ -232,6 +243,9 @@ def main() -> None:
                 steps=args.steps,
                 cfg_scale=args.cfg_scale,
                 seed=42,
+                infer_sigma=args.infer_sigma,
+                sway_s=args.sway_s,
+                crossfade_frames=crossfade_frames,
             )
 
         l1_prior = float(F.l1_loss(mel_prior, mel_gt).item())
