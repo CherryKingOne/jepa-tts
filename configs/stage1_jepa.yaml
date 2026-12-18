@@ -9,19 +9,19 @@ audio:
   f_min: 0.0
   f_max: null
   log_min: 1.0e-7
-  patch_size: 4               # 4 帧 = ~42.7ms / Token (23.4 Hz)
+  patch_size: 2               # V3 提细粒度: 2 帧 = ~21.3ms / Token (46.9 Hz)，保留清辅音与基频动态
   max_duration_sec: 15.0
   min_duration_sec: 1.2
 
 masking:
   mask_ratio: 0.50            # 目标遮挡比例 (~45%-55%)
   num_infill_blocks: 3
-  min_block_tokens: 5         # 单块最短 5 Token (200ms)
-  max_block_tokens: 15        # 单块最长 15 Token (600ms)
+  min_block_tokens: 10        # 单块最短 10 Token (~213ms)
+  max_block_tokens: 28        # 单块最长 28 Token (~597ms)
   future_prob: 0.30           # 30% 概率混合“末尾续写遮挡”
-  min_future_tokens: 10       # 末尾续写最短 400ms
-  max_future_tokens: 20       # 末尾续写最长 800ms
-  min_context_tokens: 4       # 至少保留的可见上下文 Token 数
+  min_future_tokens: 16       # 末尾续写最短 ~341ms
+  max_future_tokens: 36       # 末尾续写最长 ~768ms
+  min_context_tokens: 8       # 至少保留的可见上下文 Token 数
 
 model:
   dim: 256                    # 隐空间维度 (千小时级扩展可升至 512)
@@ -39,10 +39,11 @@ loss:
   var_weight: 1.5             # 防塌缩：通道方差下限约束权重（强于 cov，避免缩小方差作弊）
   cov_weight: 0.02            # 防塌缩：通道协方差去相关权重
   std_target: 0.9
+  sadl_weight: 0.5            # SADL (arXiv:2611.21596) 供需几何防塌缩约束权重
 
 train:
-  batch_size: 24
-  max_crop_sec: 10.0          # 单条随机裁剪上限 (10s = 250 Tokens)，节省显存
+  batch_size: 16
+  max_crop_sec: 8.0           # V3 (21.3ms/Token): 8s 约 375 Tokens；GPU 服务器可传 --batch-size 48 --amp
   epochs: 8
   lr: 5.0e-4
   min_lr: 1.0e-5

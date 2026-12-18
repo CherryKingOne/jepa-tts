@@ -108,19 +108,19 @@
        │ audio_frontend.py (hop=256, ~10.67ms/帧)
        ▼
 Log-Mel 频谱 `mel`      :  [T_mel=376, 100]
-       │ speech_jepa.py -> PatchEmbed (patch_size=4, ~42.7ms/Token)
+       │ speech_jepa.py -> PatchEmbed (patch_size=2, ~21.3ms/Token)
        ▼
-JEPA Token 序列         :  [N=94, D=256~512]
+JEPA Token 序列         :  [N=188, D=256~512]
 ```
 
-* 若音频总帧数 `T_mel` 不能被 `patch_size (4)` 整除：在尾部补静音帧（Pad）使 `T_mel % 4 == 0`，并在 `attention_mask` 中标记有效长度，避免无效尾帧参与 Loss 计算。
+* 若音频总帧数 `T_mel` 不能被 `patch_size (2)` 整除：在尾部补静音帧（Pad）使 `T_mel % 2 == 0`，并在 `attention_mask` 中标记有效长度，避免无效尾帧参与 Loss 计算。
 
 ### 3.2 `masking.py` 输出的数据约定
 
 在长度 `N` 的 Token 序列上生成掩码索引（不修改原频谱，只在编码前筛选索引）：
 
 * `context_mask` (`bool Tensor, [B, N]` 或索引列表)：`True` 表示学生可见的上下文位置（约 45%~55%）。
-* `target_mask` (`bool Tensor, [B, N]` 或索引列表)：`True` 表示被遮挡、需要预测考题的目标位置（由若干 `5~15` Token 的连续时间块 + 概率性末尾块组成）。
+* `target_mask` (`bool Tensor, [B, N]` 或索引列表)：`True` 表示被遮挡、需要预测考题的目标位置（由若干 `10~28` Token 的连续时间块 + 概率性末尾块组成）。
 * `pad_mask` (`bool Tensor, [B, N]`)：标记哪些 Token 属于真实语音，哪些属于 Batch 对齐补零（Padding 位置既不作为 Context，也不计入 Target Loss）。
 
 ---

@@ -113,6 +113,8 @@ def main() -> None:
         print(f"Auto-selected Stage 1 checkpoint: {stage1_ckpt_path} ({s1_tag or 'unversioned'})")
     s1_state, s1_meta = load_checkpoint(stage1_ckpt_path, device="cpu")
     s1_cfg = s1_meta["config"]
+    acfg.patch_size = int(s1_cfg["audio"]["patch_size"])
+    cfg["audio"]["patch_size"] = acfg.patch_size
     mel_stats = s1_meta["mel_stats"]
     s1_model_cfg = SpeechJEPAConfig(
         n_mels=acfg.n_mels,
@@ -159,7 +161,8 @@ def main() -> None:
         mlp_ratio=float(fcfg["mlp_ratio"]),
         dropout=float(fcfg["dropout"]),
         sigma_min=float(fcfg["sigma_min"]),
-        prior_sigma=float(fcfg.get("prior_sigma", 0.25)),
+        prior_sigma=float(fcfg.get("prior_sigma", 0.15)),
+        infer_sigma=float(fcfg.get("infer_sigma", 0.0)),
         prior_loss_weight=float(fcfg.get("prior_loss_weight", 1.0)),
         recon_loss_weight=float(fcfg.get("recon_loss_weight", 0.5)),
         prompt_prob=float(fcfg["prompt_prob"]),

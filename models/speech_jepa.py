@@ -15,8 +15,8 @@ from models.blocks import RMSNorm, TransformerBlock
 class SpeechJEPAConfig:
     """Architecture hyperparameters for Speech-JEPA."""
 
-    n_mels: int = 80
-    patch_size: int = 4
+    n_mels: int = 100
+    patch_size: int = 2
     dim: int = 256
     num_heads: int = 4
     encoder_layers: int = 6
@@ -272,10 +272,12 @@ class SpeechJEPA(nn.Module):
         z_pred = z_pred_all[predict_mask]       # [M_tgt, dim]
         z_target = z_target_all[predict_mask]   # [M_tgt, dim]
         h_ctx_valid = h_ctx[ctx_valid_mask]     # [M_ctx, dim]
+        z_ctx_pred = z_pred_all[keep_mask]      # [M_ctx, dim] aligned 1:1 with h_ctx_valid
 
         return {
             "z_pred": z_pred,
             "z_target": z_target,
             "h_ctx_valid": h_ctx_valid,
+            "z_ctx_pred": z_ctx_pred,
             "z_target_valid": z_target_all[pad_mask],
         }

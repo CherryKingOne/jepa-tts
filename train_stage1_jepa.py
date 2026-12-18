@@ -252,7 +252,8 @@ def main() -> None:
                 history.append(row)
                 print(
                     f"ep {epoch:02d}/{epochs:02d} | step {global_step:04d}/{total_steps:04d} | "
-                    f"loss={metrics['total']:.4f} (pred={metrics['pred']:.4f}, var={metrics['var']:.3f}, cov={metrics['cov']:.3f}) | "
+                    f"loss={metrics['total']:.4f} (pred={metrics['pred']:.4f}, var={metrics['var']:.3f}, "
+                    f"cov={metrics['cov']:.3f}, sadl={metrics.get('sadl', 0.0):.3f}) | "
                     f"cos={metrics['cos']:.3f} | std(ctx/tgt)={metrics['ctx_std']:.3f}/{metrics['tgt_std']:.3f} | "
                     f"lr={lr:.2e} | {elapsed:.1f}s"
                 )

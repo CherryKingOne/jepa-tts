@@ -11,7 +11,7 @@
 本项目面向**模型原理研究与从 0 预训练实验**，明确拒绝 DDD（领域驱动设计）式的重型分层抽象（如 Repository / Service / Factory 嵌套），坚持以下原则：
 
 1. **数据流直出，单文件自洽**：顺着 `原始数据 → 张量 → 切块 → 遮挡 → 网络 → Loss` 直白组织代码，打开一个模块或训练脚本即可从头看到尾。
-2. **显式标注张量形状**：所有模型前向传播代码的关键步骤均在注释中写明张量维度（例如 `# [B, 376, 100] -> [B, 94, 512]`）。
+2. **显式标注张量形状**：所有模型前向传播代码的关键步骤均在注释中写明张量维度（例如 `# [B, 376, 100] -> [B, 188, 256]`）。
 3. **阶段解耦，独立可测**：每个阶段均可单独验收与试听，避免端到端耦合后无法定位瓶颈。
 4. **原生支持方案 A/B 公平对比**：通过配置文件切换文本端方案（方案 1：纯从 0 训练音素编码器 vs 方案 2：音素 + 冻结 Qwen 语境特征），保持下游模型结构完全一致。
 
@@ -55,10 +55,10 @@ jepa-tts/
 │   ├── blocks.py                    # 通用积木：设备检测、RoPE、Transformer层、SwiGLU、Attention
 │   ├── checkpoint.py                # 统一 .safetensors 权重与元数据安全存取工具
 │   ├── speech_jepa.py               # 阶段1核心：切块(PatchEmbed) + 学生编码器 + 老师编码器(EMA) + 预测器
-│   ├── losses.py                    # 阶段1 Loss：隐空间预测误差 + 防塌缩正则(SIGReg/VICReg)
+│   ├── losses.py                    # 阶段1 Loss：隐空间预测误差 + VICReg + SADL (供需几何防塌缩)
 │   ├── text_encoders.py             # 【方案1 & 2对比点】PhonemeEncoder 与 PhonemeQwenEncoder（输出形状一致）
 │   ├── text2jepa.py                 # 阶段2核心：音素时长对齐(MAS/Duration) + 预测脑内JEPA特征
-│   ├── flow_decoder.py              # 阶段3核心：PriorNet粗轮廓 + 条件流匹配（JEPA特征 + 音色 -> 高清Mel频谱）
+│   ├── flow_decoder.py              # 阶段3核心：无棋盘伪影 PriorNet + Prompt Cross-Attention + x1残差Flow
 │   └── vocoder.py                   # 波形还原：Vocos（预训练24kHz转safetensors 或 MR-STFT+MPD 从0训练）
 │
 ├── train_stage1_jepa.py             # 阶段1训练脚本（单文件直白循环，从头看到尾）

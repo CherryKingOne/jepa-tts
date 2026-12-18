@@ -16,7 +16,7 @@ class FlowDecoderConfig:
     """Architecture and training hyperparameters for FlowDecoder."""
 
     n_mels: int = 100
-    patch_size: int = 4
+    patch_size: int = 2
     jepa_dim: int = 256
     dim: int = 256
     num_heads: int = 4
@@ -24,13 +24,37 @@ class FlowDecoderConfig:
     mlp_ratio: float = 4.0
     dropout: float = 0.05
     sigma_min: float = 1e-4
-    prior_sigma: float = 0.25
+    prior_sigma: float = 0.15
+    infer_sigma: float = 0.0
     prior_loss_weight: float = 1.0
     recon_loss_weight: float = 0.5
     prompt_prob: float = 0.65
     min_prompt_ratio: float = 0.15
     max_prompt_ratio: float = 0.35
     cfg_drop_prob: float = 0.10
+
+
+def spectral_detail_loss(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Penalize frequency-axis smoothing, temporal jumps, and low/mid harmonic band error."""
+    freq_diff = F.l1_loss(
+        (pred[:, :, 1:] - pred[:, :, :-1])[mask].float(),
+        (target[:, :, 1:] - target[:, :, :-1])[mask].float(),
+    )
+    pair_mask = mask[:, 1:] & mask[:, :-1]
+    time_diff = (
+        F.l1_loss(
+            (pred[:, 1:, :] - pred[:, :-1, :])[pair_mask].float(),
+            (target[:, 1:, :] - target[:, :-1, :])[pair_mask].float(),
+        )
+        if pair_mask.any()
+        else freq_diff.new_tensor(0.0)
+    )
+    low_mid_bins = min(48, pred.size(-1))
+    low_mid_l1 = F.l1_loss(
+        pred[:, :, :low_mid_bins][mask].float(),
+        target[:, :, :low_mid_bins][mask].float(),
+    )
+    return 0.5 * freq_diff + 0.25 * time_diff + 0.5 * low_mid_l1
 
 
 class Conv1dResidualBlock(nn.Module):
@@ -53,20 +77,24 @@ class Conv1dResidualBlock(nn.Module):
 
 
 class MelPriorNet(nn.Module):
-    """Deterministic Z_jepa -> coarse Log-Mel prior predictor eliminating blind noise starts."""
+    """Deterministic Z_jepa -> coarse Log-Mel prior predictor without ConvTranspose checkerboard artifacts."""
 
     def __init__(self, jepa_dim: int, hidden_dim: int, n_mels: int, patch_size: int) -> None:
         super().__init__()
-        self.upsample = nn.ConvTranspose1d(jepa_dim, hidden_dim, kernel_size=patch_size, stride=patch_size)
-        self.blocks = nn.ModuleList([Conv1dResidualBlock(hidden_dim, kernel_size=5) for _ in range(3)])
+        self.patch_size = patch_size
+        self.in_proj = nn.Linear(jepa_dim, hidden_dim)
+        self.up_smooth = nn.Conv1d(hidden_dim, hidden_dim, kernel_size=7, padding=3)
+        self.blocks = nn.ModuleList([Conv1dResidualBlock(hidden_dim, kernel_size=5) for _ in range(4)])
         self.out_norm = nn.LayerNorm(hidden_dim, eps=1e-6)
         self.out_proj = nn.Linear(hidden_dim, n_mels)
 
     def forward(self, z_jepa: torch.Tensor, target_frames: Optional[int] = None) -> torch.Tensor:
         """Predict coarse normalized Mel prior [B, T_mel, n_mels] from [B, N, jepa_dim]."""
-        h = F.silu(self.upsample(z_jepa.transpose(1, 2)))
-        if target_frames is not None and h.size(-1) != target_frames:
-            h = F.interpolate(h, size=target_frames, mode="linear", align_corners=False)
+        t_mel = target_frames or (z_jepa.size(1) * self.patch_size)
+        h = F.silu(self.in_proj(z_jepa)).transpose(1, 2)
+        if h.size(-1) != t_mel:
+            h = F.interpolate(h, size=t_mel, mode="linear", align_corners=False)
+        h = h + F.silu(self.up_smooth(h))
         for blk in self.blocks:
             h = blk(h)
         return self.out_proj(self.out_norm(h.transpose(1, 2)))
@@ -150,8 +178,16 @@ class FlowDecoder(nn.Module):
         in_ch = cfg.n_mels * 4 + 1 + cfg.dim
         self.in_proj = nn.Linear(in_ch, cfg.dim)
         self.time_embed = SinusoidalTimeEmbedding(embed_dim=128, out_dim=cfg.dim)
-        # Inject pooled prompt spectral envelope across all AdaLN layers (exact 0 when unprompted)
-        self.prompt_style_proj = nn.Linear(cfg.n_mels, cfg.dim, bias=False)
+        # Inject pooled prompt mean + std spectral envelope across all AdaLN layers (exact 0 when unprompted)
+        self.prompt_style_proj = nn.Linear(cfg.n_mels * 2, cfg.dim, bias=False)
+        # Position-free prompt cross-attention for fine vocal timbre & breath lookup across any distance
+        self.prompt_kv_proj = nn.Sequential(
+            nn.Conv1d(cfg.n_mels, cfg.dim, kernel_size=5, padding=2),
+            nn.SiLU(),
+        )
+        self.prompt_q_norm = nn.LayerNorm(cfg.dim, elementwise_affine=False, eps=1e-6)
+        self.prompt_kv_norm = nn.LayerNorm(cfg.dim, elementwise_affine=False, eps=1e-6)
+        self.prompt_cross_attn = MultiHeadAttention(cfg.dim, cfg.num_heads, dropout=cfg.dropout)
 
         self.blocks = nn.ModuleList(
             [
@@ -203,7 +239,21 @@ class FlowDecoder(nn.Module):
         prompt_count = pmask_f.sum(dim=1).clamp_min(1.0)
         has_prompt = (prompt_mask.sum(dim=1, keepdim=True) > 0).to(x_t.dtype)
         prompt_mean = ((x_prompt * pmask_f).sum(dim=1) / prompt_count) * has_prompt
-        cond_emb = self.time_embed(t) + self.prompt_style_proj(prompt_mean)
+        prompt_sq = (((x_prompt - prompt_mean.unsqueeze(1)) ** 2) * pmask_f).sum(dim=1) / prompt_count
+        prompt_std = torch.sqrt(prompt_sq + 1e-5) * has_prompt
+        cond_emb = self.time_embed(t) + self.prompt_style_proj(torch.cat([prompt_mean, prompt_std], dim=-1))
+
+        if has_prompt.any():
+            p_feat = self.prompt_kv_proj(x_prompt.transpose(1, 2)).transpose(1, 2)
+            zero_pos = torch.zeros((x_t.size(0), t_frames), dtype=torch.long, device=x_t.device)
+            cross = self.prompt_cross_attn(
+                self.prompt_q_norm(h),
+                x_kv=self.prompt_kv_norm(p_feat),
+                pos_ids_q=zero_pos,
+                pos_ids_kv=zero_pos,
+                kv_valid_mask=prompt_mask,
+            )
+            h = h + has_prompt.unsqueeze(-1) * cross
 
         for blk in self.blocks:
             h = blk(h, t_emb=cond_emb, valid_mask=mel_valid_mask)
@@ -245,7 +295,10 @@ class FlowDecoder(nn.Module):
         device = x1.device
 
         mu_mel = self.prior_net(z_jepa, target_frames=t_mel)
-        prior_loss = F.l1_loss(mu_mel[mel_valid_mask].float(), x1[mel_valid_mask].float())
+        prior_loss = (
+            F.l1_loss(mu_mel[mel_valid_mask].float(), x1[mel_valid_mask].float())
+            + 0.5 * spectral_detail_loss(mu_mel, x1, mel_valid_mask)
+        )
 
         prompt_mask = self.sample_prompt_masks(mel_valid_mask)
         gen_mask = mel_valid_mask & (~prompt_mask)
@@ -275,21 +328,7 @@ class FlowDecoder(nn.Module):
         )
         cfm_loss = F.mse_loss(x1_hat[gen_mask].float(), x1[gen_mask].float())
         recon_loss = F.l1_loss(x1_hat[gen_mask].float(), x1[gen_mask].float())
-
-        gm_pair = gen_mask[:, 1:] & gen_mask[:, :-1]
-        freq_diff_loss = F.l1_loss(
-            (x1_hat[:, :, 1:] - x1_hat[:, :, :-1])[gen_mask].float(),
-            (x1[:, :, 1:] - x1[:, :, :-1])[gen_mask].float(),
-        )
-        time_diff_loss = (
-            F.l1_loss(
-                (x1_hat[:, 1:, :] - x1_hat[:, :-1, :])[gm_pair].float(),
-                (x1[:, 1:, :] - x1[:, :-1, :])[gm_pair].float(),
-            )
-            if gm_pair.any()
-            else recon_loss.new_tensor(0.0)
-        )
-        sharp_loss = 0.35 * freq_diff_loss + 0.15 * time_diff_loss
+        sharp_loss = spectral_detail_loss(x1_hat, x1, gen_mask)
 
         total_loss = (
             cfm_loss
@@ -315,6 +354,7 @@ class FlowDecoder(nn.Module):
         steps: int = 16,
         cfg_scale: float = 1.0,
         seed: Optional[int] = None,
+        infer_sigma: Optional[float] = None,
         return_prior: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Generate normalized Log-Mel [B, T_mel, n_mels] using PriorNet + progressive x1-CFM ODE."""
@@ -330,9 +370,13 @@ class FlowDecoder(nn.Module):
             x_prompt = torch.where(prompt_mask.unsqueeze(-1), x_prompt, torch.zeros_like(x_prompt))
 
         mu_mel = self.prior_net(z_jepa, target_frames=t_mel)
-        gen = torch.Generator(device="cpu").manual_seed(seed) if seed is not None else None
-        eps = torch.randn((bsz, t_mel, self.cfg.n_mels), generator=gen, dtype=z_jepa.dtype).to(device)
-        x = mu_mel + self.cfg.prior_sigma * eps
+        sigma = self.cfg.infer_sigma if infer_sigma is None else float(infer_sigma)
+        if sigma > 0.0:
+            gen = torch.Generator(device="cpu").manual_seed(seed) if seed is not None else None
+            eps = torch.randn((bsz, t_mel, self.cfg.n_mels), generator=gen, dtype=z_jepa.dtype).to(device)
+            x = mu_mel + sigma * eps
+        else:
+            x = mu_mel.clone()
         x = torch.where(prompt_mask.unsqueeze(-1), x_prompt, x)
 
         dt = 1.0 / float(max(1, steps))

@@ -230,11 +230,21 @@ def main() -> None:
     token_stds = tok_feats.std(dim=0, unbiased=False).numpy()
     dead_ratio = float((token_stds < 0.05).mean() * 100.0)
 
+    centered = tok_feats - tok_feats.mean(dim=0, keepdim=True)
+    sing_vals = torch.linalg.svdvals(centered.float())
+    probs = (sing_vals ** 2) / (sing_vals ** 2).sum().clamp_min(1e-12)
+    eff_rank = float(torch.exp(-(probs * torch.log(probs.clamp_min(1e-12))).sum()).item())
+    mean_bias_ratio = float(tok_feats.mean(dim=0).norm().item() / max(1e-6, tok_feats.norm(dim=1).mean().item()))
+
     print("=== Stage 1 Collapse & Feature Health Check ===")
     print(f"Evaluated clips: {utt_feats.size(0)} | Token samples: {tok_feats.size(0)}")
     print(
         f"Channel std -> mean: {token_stds.mean():.4f} | min: {token_stds.min():.4f} | "
         f"max: {token_stds.max():.4f} | dead (<0.05): {dead_ratio:.1f}%"
+    )
+    print(
+        f"Geometry (SADL check) -> EffectiveRank: {eff_rank:.1f}/{tok_feats.size(1)} "
+        f"({100.0 * eff_rank / tok_feats.size(1):.1f}%) | shared_bias_ratio: {100.0 * mean_bias_ratio:.1f}%"
     )
 
     # Probe 1: Language group classification (zh, en, ja, ko, dialect)
