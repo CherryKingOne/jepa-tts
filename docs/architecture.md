@@ -180,8 +180,8 @@ flowchart LR
         NET --> VLOSS["目标速度场 v_theta ≈ x1 - x0 (仅未Prompt有效区 0.5*L1 + 0.5*MSE) + 动态EMA"]
     end
 
-    subgraph Infer["推理期：低温起点(0.75*prior_sigma) + 16步 Sway-Midpoint ODE + 40ms边界平滑"]
-        N0["x0 = mu_mel + infer_sigma*eps (Prompt帧强置为真实Mel)"] --> ODE["16步 Sway Midpoint / Euler ODE (+ CFG 1.3 + Cross-fade)"]
+    subgraph Infer["推理期：低温起点(0.45*prior_sigma) + 16步 Sway-Midpoint ODE + 40ms边界平滑"]
+        N0["x0 = mu_mel + infer_sigma*eps (Prompt帧强置为真实Mel)"] --> ODE["16步 Sway Midpoint / Euler ODE (+ CFG 1.15 + Cross-fade)"]
         NET -.->|"多步积分沿直线流场去噪重构"| ODE
         ODE --> MEL["高清 Log-Mel 频谱 (T_mel x 100)"]
         MEL --> VOC["Vocos 声码器 (ISTFT)"]
@@ -208,7 +208,7 @@ flowchart LR
 | **JEPA 切片粒度** | `patch_size=2` (`~21.3ms`/Token, `46.9 Hz`) | 兼顾清辅音瞬态/基频变化与序列压缩 |
 | **JEPA 遮挡策略** | 块长 `10~28` Token (`~0.21s~0.60s`)，总遮挡率 `~50%` | 70% 中间多块挖空 + 30% 末尾续写 |
 | **隐空间维度 `D`** | `512`（`15w` 大规模）/ `384`（`3k` 小规模） | 配合 VICReg + SADL 防止维度与秩塌缩 |
-| **Flow 目标与时间采样** | 标准 **OT-CFM `v`-prediction** + **F5-TTS Sway Sampling (`s=-1.0`)**，推理 `16` 步 **Midpoint** / Euler ODE | 彻底消除 `x1`-prediction 在 $t \to 1$ 的步进放大漂移；PriorNet 暖机冻结并按 `2×res_std` 自动标定 `prior_sigma ∈ [0.35, 0.60]`（推理温度 `0.75 × prior_sigma`），配合动态预热 EMA（`0.9995`/`0.999`）稳住高频细节 |
+| **Flow 目标与时间采样** | 标准 **OT-CFM `v`-prediction** + **F5-TTS Sway Sampling (`s=-1.0`)**，推理 `16` 步 **Midpoint** / Euler ODE | 彻底消除 `x1`-prediction 在 $t \to 1$ 的步进放大漂移；PriorNet 暖机冻结并按 `1.6×res_std` 自动标定 `prior_sigma ∈ [0.30, 0.45]`（推理温度 `0.45 × prior_sigma` ≈ `0.15~0.20`），配合动态预热 EMA（`0.9995`/`0.999`）稳住高频、避免 Vocos 相位噪点 |
 
 ---
 

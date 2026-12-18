@@ -188,7 +188,7 @@ def run_prior_warmup(
     flow.prior_net.load_state_dict(best_prior_state)
     freeze_prior_net(flow)
     final_val_l1, final_res_std = evaluate_prior_and_residual_std(flow, jepa, val_loader, patch_size, device)
-    calibrated_sigma = float(min(0.60, max(0.35, 2.0 * final_res_std)))
+    calibrated_sigma = float(min(0.45, max(0.30, 1.6 * final_res_std)))
     print(
         f"[Phase 1 Complete & Frozen] best val_L1={final_val_l1:.4f} | res_std={final_res_std:.4f} -> "
         f"calibrated prior_sigma={calibrated_sigma:.4f}"
@@ -501,7 +501,7 @@ def main() -> None:
         prior_lr=float(fcfg.get("prior_lr", 5.0e-4)),
     )
     flow_cfg.prior_sigma = calibrated_sigma
-    flow_cfg.infer_sigma = round(0.75 * calibrated_sigma, 4)
+    flow_cfg.infer_sigma = round(0.45 * calibrated_sigma, 4)
     flow.cfg.prior_sigma = calibrated_sigma
     flow.cfg.infer_sigma = flow_cfg.infer_sigma
 
